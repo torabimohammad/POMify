@@ -14,16 +14,7 @@ The extension aims to **reduce manual effort** in creating maintainable UI tests
 
 ## Features
 
-### 1) Convert a `.feature` file to POM + JUnit 5 test
-- Generates one or more Page Objects under `pages` (configurable)
-- Generates a JUnit 5 test under `tests` (configurable)
-- You can run it on the whole file or **only on the selected text**.
-
-Command:
-- **Convert .feature file in a test with POM structure**  
-  `extension.Gherkin_To_POM`
-
-### 2) Convert a Java E2E test to POM + JUnit 5 test
+### 1) Convert a Java E2E test to POM + JUnit 5 test
 - Extracts actions and locators from a working E2E test
 - Produces Page Objects + a clean test that uses Page Object methods.
 
@@ -31,7 +22,7 @@ Command:
 - **Convert an E2E .java test in POM structure**  
   `extension.E2E_to_POM`
 
-### 3) Project indexing & Page Object reuse (PO_INDEX)
+### 2) Project indexing & Page Object reuse (PO_INDEX)
 GT-o-POM scans your workspace and builds a cache of existing Java classes at:
 
 - `<workspace>/.gtopom/poIndex.json`
@@ -40,22 +31,17 @@ This index is used to:
 - detect existing Page Objects,
 - reuse/match them via **standard similarity** (threshold configurable).
 
-### 4) Safe materialization (merge instead of overwrite)
+### 3) Safe materialization (merge instead of overwrite)
 When enabled, the extension tries to **merge non-destructively**:
 - add missing imports,
 - add missing fields (e.g., locators),
 - add missing methods,
 while leaving existing code intact.
 
-### 5) Report after generation
+### 4) Report after generation
 After generating files, GT-o-POM shows a summary and a report containing:
 - created / merged / overwritten / skipped files,
 - basic merge statistics.
-
-> Screenshots/animations (optional):
->  
-> `![GT-o-POM command palette](images/command-palette.png)`  
-> `![GT-o-POM report](images/report.png)`
 
 ---
 
@@ -109,9 +95,8 @@ Run:
 The key is stored using VS Code **Secret Storage**.
 
 ### B) Run on a file
-1. Open a `.feature` or `.java` file.
-2. (Optional) Select a portion of the file to generate from.
-3. Open the Command Palette and run the appropriate GT-o-POM command.
+1. Open a `.java` file.
+2. Open the Command Palette and run the appropriate GT-o-POM command.
 
 The extension will:
 - build/load the PO index cache in `.gtopom/`,
@@ -123,8 +108,6 @@ The extension will:
 
 ## Known Issues
 
-- **Gherkin settings currently not applied**: the generator reads `E2E_*` settings also for Gherkin runs (see `getConfiguration()` in `src/extension.ts`).  
-  Workaround: set the `E2E_*` settings to your desired values.
 - **Some generated files may be skipped** if Java formatting fails during the Prettier guardrail step (check any `.gtopom-debug/` folders near the target files).
 - Standard reuse depends on your project conventions (e.g., Page Objects under a `pages` path/package).
 
