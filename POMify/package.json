@@ -1,0 +1,127 @@
+{
+  "name": "gt-o-pom",
+  "displayName": "GT-o-POM",
+  "description": "The purpose of the extension is to create a Page Object Model structure for test cases written in Gherkin natural language or based on working E2E tests.",
+  "version": "0.0.1",
+  "type": "module",
+  "engines": {
+    "vscode": "^1.103.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onCommand:extension.E2E_to_POM",
+    "onCommand:extension.setOpenAIKey"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "extension.E2E_to_POM",
+        "title": "Convert an E2E .java test in POM structure"
+      },
+      {
+        "command": "extension.setOpenAIKey",
+        "title": "Set OpenAI API Key that must be used for the extension"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "extension.E2E_to_POM",
+          "when": "editorLangId == java",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "extension.E2E_to_POM",
+          "when": "resourceExtname == .java",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "extension.E2E_to_POM",
+          "when": "editorHasSelection",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "type": "object",
+      "title": "All configurations for POM objects",
+      "properties": {
+        "E2E_POM.outDir": {
+          "type": "string",
+          "default": "src/test/java",
+          "description": "Output directory for generated POM files"
+        },
+        "E2E_TEST.outDir": {
+          "type": "string",
+          "default": "src/test/java",
+          "description": "Output directory for generated TEST files"
+        },
+        "E2E_POM.basePackage": {
+          "type": "string",
+          "default": "pages",
+          "description": "package for generated POM files"
+        },
+        "E2E_TEST.basePackage": {
+          "type": "string",
+          "default": "tests",
+          "description": "package for generated TEST files"
+        },
+        "API_Engine.model": {
+          "type": "string",
+          "default": "gpt-4.1-mini",
+          "description": "OpenAI model used"
+        },
+        "gtopom.safeMerge": {
+          "type": "boolean",
+          "default": true
+        },
+        "gtopom.forceOverwrite": {
+          "type": "boolean",
+          "default": false
+        },
+        "gtopom.debug": {
+          "type": "boolean",
+          "default": false
+        },
+        "gtopom.standardThreshold": {
+          "type": "number",
+          "default": 0.72,
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run compile && npm run lint",
+    "lint": "eslint src",
+    "test": "vscode-test"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.18.1",
+    "@types/vscode": "^1.103.0",
+    "@typescript-eslint/eslint-plugin": "^8.42.0",
+    "@typescript-eslint/parser": "^8.42.0",
+    "@vscode/test-cli": "^0.0.11",
+    "@vscode/test-electron": "^2.5.2",
+    "eslint": "^9.34.0",
+    "prettier": "^3.6.2",
+    "prettier-plugin-java": "^2.7.5",
+    "typescript": "^5.9.2"
+  },
+  "dependencies": {
+    "java-parser": "^3.0.1",
+    "openai": "^5.20.1"
+  }
+}
