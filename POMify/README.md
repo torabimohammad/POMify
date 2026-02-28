@@ -2,8 +2,7 @@
 
 GT-o-POM is a Visual Studio Code extension that generates a **Page Object Model (POM)** structure from:
 
-- **Gherkin** `.feature` files, or
-- existing **Java Selenium + JUnit 5** end-to-end (E2E) tests.
+- Existing **Java Selenium + JUnit 5** end-to-end (E2E) tests.
 
 The extension aims to **reduce manual effort** in creating maintainable UI tests by:
 - generating Page Objects + a POM-based JUnit test,
