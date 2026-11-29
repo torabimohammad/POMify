@@ -6,6 +6,7 @@ import { materializeGeneratedFiles } from "./materializer/index.js";
 import { buildPOIndex, savePOIndex, loadPOIndex } from "./indexer.js";
 import { SYSTEM as SYSTEM_PROMPT, buildUserE2E } from "./prompts/prompts.js";
 import { showMaterializeReportUI } from "./reporting/materializeReport.js";
+import { getJavaClassName } from "./materializer/standardizer.js";
 import type { PO_Index } from "./indexer.js";
 import type { MaterializeOptions, MaterializeSummary } from "./materializer/types.js";
 import {
@@ -65,7 +66,7 @@ async function isPOIndexCacheValid(cachePath: string): Promise<boolean> {
 	for (const uri of javaUris) {
 		try {
 			const st = await vscode.workspace.fs.stat(uri);
-			if (st.mtime > cacheMtimeMs) return false;
+			if (st.mtime > cacheMtimeMs) {return false;}
 		} catch {
 			// ignore
 		}
@@ -76,7 +77,7 @@ async function isPOIndexCacheValid(cachePath: string): Promise<boolean> {
 // Get the workspace root folder
 function getWorkspaceRoot(): string {
 	const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-	if (!ws) throw new Error("No open workspaces");
+	if (!ws) {throw new Error("No open workspaces");}
 	return ws;
 }
 
@@ -99,13 +100,13 @@ function getConfiguration(): GenConfiguration {
 }
 
 // Check the editor
-function getActivateEditorText(): { text: string; baseName: string } {
+function getActivateEditorText(): { text: string; baseName: string; filePath: string } {
 	const ed = vscode.window.activeTextEditor;
-	if (!ed) throw new Error("No active editor.");
+	if (!ed) {throw new Error("No active editor.");}
 	const text = ed.document.getText(ed.selection.isEmpty ? undefined : ed.selection);
 	const baseName = path.basename(ed.document.uri.fsPath);
-	if (!text.trim()) throw new Error("The text or the selection are empty.");
-	return { text, baseName };
+	if (!text.trim()) {throw new Error("The text or the selection are empty.");}
+	return { text, baseName, filePath: ed.document.uri.fsPath };
 }
 
 // Extract the json response of the model
@@ -146,7 +147,8 @@ async function generate(
 	kind: "e2e",
 	ctx: vscode.ExtensionContext,
 	sourceText: string,
-	baseName: string
+	baseName: string,
+	inputFile?: string
 ): Promise<{ summary: MaterializeSummary; intent: IntentReport[] }> {
 	const wsRoot = getWorkspaceRoot();
 	const cfg = getConfiguration();
@@ -154,6 +156,8 @@ async function generate(
 	const openai = new OpenAI({ apiKey: key });
 	const runId = new Date().toISOString();
 
+	// "AddUserTest.java" -> "AddUserTest" (the prompt adds "POMTest" to this name)
+	const testBaseName = baseName.replace(/\.java$/i, "");
 	trace(runId, "generate:start", { kind, baseName });
 	trace(runId, "config", cfg);
 	trace(runId, "workspace", wsRoot);
@@ -209,7 +213,7 @@ async function generate(
 		}
 	}
 
-	const userPrompt = buildUserE2E(poIndexJson, sourceText, baseName, cfg.basePackagePO, cfg.basePackageTEST, intentContract);
+	const userPrompt = buildUserE2E(poIndexJson, sourceText, testBaseName, cfg.basePackagePO, cfg.basePackageTEST, intentContract);
 	trace(runId, "llm:prompt", { systemChars: systemPrompt.length, userChars: userPrompt.length });
 	const data = await callModel(openai, cfg.OpenAI_model, systemPrompt, userPrompt);
 
@@ -229,6 +233,9 @@ async function generate(
 		forceOverwrite: cfg.forceOverwrite,
 		debug: cfg.debug,
 		standardThreshold: cfg.standardThreshold,
+		// the original test is never changed
+		protectedFiles: inputFile ? [inputFile] : [],
+		inputClassName: getJavaClassName(sourceText) ?? testBaseName,
 		poIndex,
 	};
 
@@ -250,14 +257,14 @@ async function runIntentCheck(
 	try {
 		const project = await loadProject(wsRoot);
 		for (const r of summary.reports ?? []) {
-			if (r.action === "skipped") continue;
+			if (r.action === "skipped") {continue;}
 			let text: string;
 			try {
 				text = await fs.readFile(r.filePath, "utf8");
 			} catch {
 				continue;
 			}
-			if (!/@(Test|ParameterizedTest|RepeatedTest)\b/.test(text)) continue;
+			if (!/@(Test|ParameterizedTest|RepeatedTest)\b/.test(text)) {continue;}
 			const report = checkIntent(project, sourceText, text, r.filePath);
 			results.push(report);
 			const outDir = path.join(wsRoot, ".gtopom", "intent");
@@ -292,11 +299,11 @@ export function activate(context: vscode.ExtensionContext) {
 	context.subscriptions.push(
 		vscode.commands.registerCommand("extension.E2E_to_POM", async () => {
 			try {
-				const { text, baseName } = getActivateEditorText();
+				const { text, baseName, filePath } = getActivateEditorText();
 				const { summary, intent } = await vscode.window.withProgress(
 					{ location: vscode.ProgressLocation.Notification, title: "Creating POM files from E2E..." },
 					async () => {
-						return await generate("e2e", context, text, baseName);
+						return await generate("e2e", context, text, baseName, filePath);
 					}
 				);
 				const wsRoot = getWorkspaceRoot();

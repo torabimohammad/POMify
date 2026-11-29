@@ -18,20 +18,24 @@ async function dumpBrokenJava(fileAbs, label, text) {
     return out;
 }
 function avoidDoubleRootSegment(relPath, baseDir, rootPkg) {
-    if (!relPath)
+    if (!relPath) {
         return relPath;
-    if (!rootPkg)
+    }
+    if (!rootPkg) {
         return relPath;
+    }
     // Let's take the last segment of the root package, e.g., “com.example.pages” -> “pages.”
     const lastSeg = rootPkg.split(".").pop();
-    if (!lastSeg)
+    if (!lastSeg) {
         return relPath;
+    }
     const normRel = path.normalize(relPath);
     const normBase = path.normalize(baseDir);
     const relParts = normRel.split(path.sep).filter(Boolean);
     const baseParts = normBase.split(path.sep).filter(Boolean);
-    if (!relParts.length || !baseParts.length)
+    if (!relParts.length || !baseParts.length) {
         return relPath;
+    }
     const firstRel = relParts[0].toLowerCase();
     const lastBase = baseParts[baseParts.length - 1].toLowerCase();
     const lastPkg = lastSeg.toLowerCase();
@@ -55,6 +59,20 @@ async function tryFormatJava(source, filePath) {
         return { ok: false, text: source, error };
     }
 }
+function samePath(a, b) {
+    const na = path.resolve(a);
+    const nb = path.resolve(b);
+    return process.platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+function isProtected(fileAbs, protectedFiles) {
+    return (protectedFiles ?? []).some((p) => samePath(p, fileAbs));
+}
+// Rename a class: its declaration and its constructors (word "Name" followed by "(").
+export function renameJavaClass(content, from, to) {
+    return content
+        .replace(new RegExp(`\\bclass\\s+${from}\\b`), `class ${to}`)
+        .replace(new RegExp(`(\\b(?:public|protected|private)\\s+)${from}(\\s*\\()`, "g"), `$1${to}$2`);
+}
 /** Public API **/
 export async function materializeGeneratedFiles(data, opts) {
     ensureFilesArray(data); // Validate the answer
@@ -63,8 +81,9 @@ export async function materializeGeneratedFiles(data, opts) {
     // Debug logger
     const debug = Boolean(opts.debug);
     const dbg = (...args) => {
-        if (debug)
+        if (debug) {
             console.log("[GT-o-POM][materializer]", ...args);
+        }
     };
     // Initialize counters
     let pagesCount = 0;
@@ -98,6 +117,18 @@ export async function materializeGeneratedFiles(data, opts) {
         }
         // Re-evaluate classification after standardized redirection (path may change)
         isTest = classifyIsTest(f.content, cleanedPath);
+        // A generated test must not take the name of the original test (it would be merged into it).
+        const genClass = getJavaClassName(f.content);
+        if (isTest && genClass && opts.inputClassName && genClass === opts.inputClassName) {
+            const newName = `${genClass}POMTest`;
+            f.content = renameJavaClass(f.content, genClass, newName);
+            dbg("test:renamed", { from: genClass, to: newName });
+        }
+        // Java needs file name == public class name.
+        const finalClass = getJavaClassName(f.content);
+        if (finalClass && path.basename(cleanedPath) !== `${finalClass}.java`) {
+            cleanedPath = path.join(path.dirname(cleanedPath), `${finalClass}.java`);
+        }
         dbg("file:classified", { cleanedPath, isTest });
         // Force package line
         const targetPkg = isTest ? basePackageTests : basePackagePages;
@@ -108,6 +139,19 @@ export async function materializeGeneratedFiles(data, opts) {
         relPath = avoidDoubleRootSegment(relPath, baseDir, targetPkg);
         const fileAbs = path.join(baseDir, relPath);
         dbg("file:finalTarget", { fileAbs, relPath, package: targetPkg });
+        // Safety net: never write into the original test.
+        if (isProtected(fileAbs, opts.protectedFiles)) {
+            dbg("file:protected -> skip", fileAbs);
+            reports.push({
+                filePath: fileAbs,
+                action: "skipped",
+                reason: "protected_input_file",
+                addedMethods: 0,
+                skippedExisting: 0,
+                addedImports: 0,
+            });
+            return;
+        }
         await ensureDir(fileAbs); // Create folder (if not existing)
         // Read existing file (if any)
         const existingText = await readFileUtf8IfExists(fileAbs);
@@ -181,10 +225,12 @@ export async function materializeGeneratedFiles(data, opts) {
         // Write ONLY if formatting succeeded
         await writeFileUtf8(fileAbs, fmt.text);
         writtenFiles.push(relPath);
-        if (isTest)
+        if (isTest) {
             testsCount++;
-        else
+        }
+        else {
             pagesCount++;
+        }
         dbg("file:action", { action, fileAbs });
         reports.push({
             filePath: fileAbs,
