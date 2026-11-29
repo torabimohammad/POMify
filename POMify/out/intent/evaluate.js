@@ -423,7 +423,8 @@ export class Evaluator {
     callUserMethod(owner, m, self, args, frame) {
         const env = new Map();
         m.params.forEach((p, i) => env.set(p, args[i]));
-        const isPO = self?.k === "obj" && self.cls !== this.testClassName;
+        // Page Object method, or a helper of a base class (e.g. BaseTest.goToAdminHome): the step is not in the test itself.
+        const isPO = (self?.k === "obj" && self.cls !== this.testClassName) || owner.name !== this.testClassName;
         const label = `${owner.name}.${m.name}`;
         const fr = { env, self, clsName: owner.name, via: isPO ? [...frame.via, label] : frame.via };
         const r = this.withDepth(() => this.execBody(m, fr));
