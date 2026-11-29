@@ -95,6 +95,16 @@
           "default": 0.72,
           "minimum": 0,
           "maximum": 1
+        },
+        "gtopom.intentContract": {
+          "type": "boolean",
+          "default": true,
+          "description": "Add the list of steps and checks of the original test to the prompt (the model must keep them)."
+        },
+        "gtopom.intentCheck": {
+          "type": "boolean",
+          "default": true,
+          "description": "After generation, check that the refactored test keeps the steps, values and checks of the original test. Results go to the report and to .gtopom/intent/."
         }
       }
     }
@@ -105,7 +115,8 @@
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src",
-    "test": "vscode-test"
+    "test": "vscode-test",
+    "test:unit": "npm run compile && mocha --ui tdd out/test/unit/**/*.test.js"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

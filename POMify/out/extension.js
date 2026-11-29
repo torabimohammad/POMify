@@ -6,6 +6,7 @@ import { materializeGeneratedFiles } from "./materializer/index.js";
 import { buildPOIndex, savePOIndex, loadPOIndex } from "./indexer.js";
 import { SYSTEM as SYSTEM_PROMPT, buildUserE2E } from "./prompts/prompts.js";
 import { showMaterializeReportUI } from "./reporting/materializeReport.js";
+import { loadProject, extractIntent, buildIntentContract, checkIntent, formatIntentMarkdown, } from "./intent/index.js";
 const SECRET_KEY_OPENAI = "OPENAI_API_KEY"; // Need to generate key from OpenAI Api keys
 // Utility for debug
 function trace(runId, step, details) {
@@ -21,7 +22,7 @@ async function getOpenAIKey(ctx) {
     }
     return key;
 }
-//Check the validity of the POIndex Cache to save resources
+// Check the validity of the POIndex Cache to save resources
 async function isPOIndexCacheValid(cachePath) {
     let cacheMtimeMs;
     try {
@@ -64,7 +65,9 @@ function getConfiguration() {
         safeMerge: cfg.get("gtopom.safeMerge") ?? true,
         forceOverwrite: cfg.get("gtopom.forceOverwrite") ?? false,
         debug: cfg.get("gtopom.debug") ?? false,
-        canonicalThreshold: Number(cfg.get("gtopom.canonicalThreshold") ?? 0.72),
+        standardThreshold: Number(cfg.get("gtopom.standardThreshold") ?? 0.72),
+        intentContract: cfg.get("gtopom.intentContract") ?? true,
+        intentCheck: cfg.get("gtopom.intentCheck") ?? true,
     };
 }
 // Check the editor
@@ -149,7 +152,19 @@ async function generate(kind, ctx, sourceText, baseName) {
     const systemPrompt = SYSTEM_PROMPT
         .replaceAll("{{basePackagePO}}", cfg.basePackagePO)
         .replaceAll("{{basePackageTEST}}", cfg.basePackageTEST);
-    const userPrompt = buildUserE2E(poIndexJson, sourceText, baseName, cfg.basePackagePO, cfg.basePackageTEST);
+    // Direction 1: tell the model exactly which steps and checks it must keep.
+    let intentContract = "";
+    if (cfg.intentContract) {
+        try {
+            const project = await loadProject(wsRoot);
+            intentContract = buildIntentContract(extractIntent(project, sourceText));
+            trace(runId, "intent:contract", { chars: intentContract.length });
+        }
+        catch (e) {
+            trace(runId, "intent:contract:error", String(e));
+        }
+    }
+    const userPrompt = buildUserE2E(poIndexJson, sourceText, baseName, cfg.basePackagePO, cfg.basePackageTEST, intentContract);
     trace(runId, "llm:prompt", { systemChars: systemPrompt.length, userChars: userPrompt.length });
     const data = await callModel(openai, cfg.OpenAI_model, systemPrompt, userPrompt);
     trace(runId, "llm:parsed", {
@@ -165,12 +180,43 @@ async function generate(kind, ctx, sourceText, baseName) {
         safeMerge: cfg.safeMerge,
         forceOverwrite: cfg.forceOverwrite,
         debug: cfg.debug,
-        canonicalThreshold: cfg.canonicalThreshold,
+        standardThreshold: cfg.standardThreshold,
         poIndex,
     };
     const summary = await materializeGeneratedFiles(data, opts);
     trace(runId, "materialize:done", summary);
-    return summary;
+    const intent = cfg.intentCheck ? await runIntentCheck(wsRoot, sourceText, summary, runId) : [];
+    return { summary, intent };
+}
+// Direction 1: compare the original test with each written test file (after merging with existing Page Objects).
+async function runIntentCheck(wsRoot, sourceText, summary, runId) {
+    const results = [];
+    try {
+        const project = await loadProject(wsRoot);
+        for (const r of summary.reports ?? []) {
+            if (r.action === "skipped")
+                continue;
+            let text;
+            try {
+                text = await fs.readFile(r.filePath, "utf8");
+            }
+            catch {
+                continue;
+            }
+            if (!/@(Test|ParameterizedTest|RepeatedTest)\b/.test(text))
+                continue;
+            const report = checkIntent(project, sourceText, text, r.filePath);
+            results.push(report);
+            const outDir = path.join(wsRoot, ".gtopom", "intent");
+            await fs.mkdir(outDir, { recursive: true });
+            await fs.writeFile(path.join(outDir, `${report.generatedTest}.json`), JSON.stringify(report, null, 2), "utf8");
+            trace(runId, "intent:check", { test: report.generatedTest, verdict: report.verdict, issues: report.issues.length });
+        }
+    }
+    catch (e) {
+        trace(runId, "intent:check:error", String(e));
+    }
+    return results;
 }
 // This method is called when the extension is activated
 export function activate(context) {
@@ -190,12 +236,15 @@ export function activate(context) {
     context.subscriptions.push(vscode.commands.registerCommand("extension.E2E_to_POM", async () => {
         try {
             const { text, baseName } = getActivateEditorText();
-            const summary = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Creating POM files from E2E..." }, async () => {
+            const { summary, intent } = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Creating POM files from E2E..." }, async () => {
                 return await generate("e2e", context, text, baseName);
             });
             const wsRoot = getWorkspaceRoot();
             const cfg = getConfiguration();
-            await showMaterializeReportUI(wsRoot, cfg, "e2e", baseName, summary);
+            await showMaterializeReportUI(wsRoot, cfg, "e2e", baseName, summary, {
+                markdown: intent.map(formatIntentMarkdown).join("\n"),
+                verdicts: intent.map((r) => r.verdict),
+            });
         }
         catch (e) {
             vscode.window.showErrorMessage(`Errore: ${e.message || e}`);

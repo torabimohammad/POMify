@@ -178,20 +178,32 @@ export async function showMaterializeReportUI(
 	cfg: ReportConfig,
 	kind: "gherkin" | "e2e",
 	baseName: string,
-	summary: MaterializeSummary
+	summary: MaterializeSummary,
+	intent?: { markdown: string; verdicts: string[] }
 ) {
-	const md = buildMaterializeReportMarkdown(wsRoot, cfg, kind, baseName, summary);
+	let md = buildMaterializeReportMarkdown(wsRoot, cfg, kind, baseName, summary);
+	if (intent?.markdown) md += "\n" + intent.markdown;
 	const c = summarizeReports(summary);
 
-	const shortMsg =
+	let shortMsg =
 		`POMify: pages=${summary.pages}, tests=${summary.tests} | ` +
 		`created=${c.created}, merged=${c.merged}, overwritten=${c.overwritten}, skipped=${c.skipped}`;
 
-	const action = await vscode.window.showInformationMessage(
-		shortMsg,
-		"Open report",
-		"Copy report"
-	);
+	const verdicts = intent?.verdicts ?? [];
+	const violated = verdicts.includes("violated");
+	const review = verdicts.includes("review");
+	if (verdicts.length) {
+		shortMsg += violated
+			? " | Test meaning NOT kept: see report"
+			: review
+				? " | Test meaning: please review"
+				: verdicts.every((v) => v === "preserved")
+					? " | Test meaning kept"
+					: "";
+	}
+
+	const show = violated ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+	const action = await show(shortMsg, "Open report", "Copy report");
 
 	if (action === "Open report") {
 		await showReportMarkdown(md);

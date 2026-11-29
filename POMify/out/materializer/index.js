@@ -6,7 +6,7 @@ import { normalizePackageLine } from "./packaging.js";
 import { cleanRelativePath, computeRelPath } from "./pathing.js";
 import { ensureDir, writeFileUtf8, readFileUtf8IfExists } from "./fileio.js";
 import { mergeJavaNonDestructive } from "./mergeJava.js";
-import { findCanonicalTarget, getJavaClassName } from "./canonical.js";
+import { findStandardTarget, getJavaClassName } from "./standardizer.js";
 import prettier from "prettier";
 import javaPlugin from "prettier-plugin-java";
 async function dumpBrokenJava(fileAbs, label, text) {
@@ -22,7 +22,7 @@ function avoidDoubleRootSegment(relPath, baseDir, rootPkg) {
         return relPath;
     if (!rootPkg)
         return relPath;
-    // prendiamo l'ultimo segmento del package root, es: "com.example.pages" -> "pages"
+    // Let's take the last segment of the root package, e.g., “com.example.pages” -> “pages.”
     const lastSeg = rootPkg.split(".").pop();
     if (!lastSeg)
         return relPath;
@@ -35,20 +35,13 @@ function avoidDoubleRootSegment(relPath, baseDir, rootPkg) {
     const firstRel = relParts[0].toLowerCase();
     const lastBase = baseParts[baseParts.length - 1].toLowerCase();
     const lastPkg = lastSeg.toLowerCase();
-    // caso tipico:
-    //  baseDir = ".../src/test/java/pages"
-    //  relPath = "pages/LoginPage.java"
-    //  rootPkg = "pages"
     if (firstRel === lastBase && firstRel === lastPkg) {
         const sliced = relParts.slice(1);
         return sliced.length ? path.join(...sliced) : "";
     }
     return relPath;
 }
-/**
- * Try to format Java with Prettier. If it fails, returns ok=false + error.
- * This allows the caller to SKIP writing (keeping the existing file safe).
- */
+// Try to format Java with Prettier. If it fails, returns ok=false + error. This allows the caller to SKIP writing (keeping the existing file safe).
 async function tryFormatJava(source, filePath) {
     try {
         const text = await prettier.format(source, {
@@ -66,8 +59,8 @@ async function tryFormatJava(source, filePath) {
 export async function materializeGeneratedFiles(data, opts) {
     ensureFilesArray(data); // Validate the answer
     // Deconstruct opts with defaults
-    const { outAbsPages, outAbsTests, basePackagePages = "pages", basePackageTests = "tests", classifyIsTest = defaultIsTest, safeMerge = true, forceOverwrite = false, canonicalThreshold = 0.72, } = opts;
-    // Debug logger (safe even if debug isn't in the TS type)
+    const { outAbsPages, outAbsTests, basePackagePages = "pages", basePackageTests = "tests", classifyIsTest = defaultIsTest, safeMerge = true, forceOverwrite = false, standardThreshold = 0.72, } = opts;
+    // Debug logger
     const debug = Boolean(opts.debug);
     const dbg = (...args) => {
         if (debug)
@@ -78,23 +71,23 @@ export async function materializeGeneratedFiles(data, opts) {
     let testsCount = 0;
     const writtenFiles = [];
     const reports = [];
-    // Process files in parallel
+    // Process files
     await Promise.all(data.files.map(async (f) => {
         if (!f || typeof f.content !== "string") {
-            console.error("Voce files malformata:", f);
-            throw new Error("Voce 'files' malformata (manca 'content').");
+            console.error("Malformed voice files:", f);
+            throw new Error("Malformed 'files' entry (missing 'content').");
         }
         dbg("file:incoming", { path: f.path, contentChars: f.content.length });
         let cleanedPath = cleanRelativePath(typeof f.path === "string" ? f.path.trim() : "");
         dbg("file:cleanedPath", cleanedPath);
         let isTest = classifyIsTest(f.content, cleanedPath);
-        dbg("file:classified:preCanonical", { cleanedPath, isTest });
+        dbg("file:classified:preStandard", { cleanedPath, isTest });
         // ONLY for non-tests (pages): try to reuse an existing Page Object class
         if (!isTest && opts.poIndex) {
-            const decision = findCanonicalTarget(cleanedPath, f.content, opts.poIndex, canonicalThreshold);
-            dbg("canonical:decision", decision);
+            const decision = findStandardTarget(cleanedPath, f.content, opts.poIndex, standardThreshold);
+            dbg("standard:decision", decision);
             if (decision.action === "reuse") {
-                console.log(`[canonical] Reuse ${cleanedPath} -> ${decision.targetPath} (score=${decision.score.toFixed(2)})`);
+                console.log(`[standard] Reuse ${cleanedPath} -> ${decision.targetPath} (score=${decision.score.toFixed(2)})`);
                 cleanedPath = decision.targetPath;
                 const className = getJavaClassName(f.content);
                 if (className && className !== decision.targetClass) {
@@ -103,7 +96,7 @@ export async function materializeGeneratedFiles(data, opts) {
                 }
             }
         }
-        // Re-evaluate classification after canonical redirection (path may change)
+        // Re-evaluate classification after standardized redirection (path may change)
         isTest = classifyIsTest(f.content, cleanedPath);
         dbg("file:classified", { cleanedPath, isTest });
         // Force package line
@@ -146,19 +139,18 @@ export async function materializeGeneratedFiles(data, opts) {
             candidateText = incomingText;
             action = "created";
         }
-        // ✅ FIX FONDAMENTALE: format/validazione prima di scrivere.
-        // Se Prettier fallisce, NON sovrascrivere file esistente.
+        // If Prettier fails, DO NOT overwrite existing files.
         const fmt = await tryFormatJava(candidateText, fileAbs);
         if (!fmt.ok) {
             dbg("format:error", {
                 fileAbs,
                 message: String(fmt.error?.message ?? fmt.error),
             });
-            // Se esiste già: mantieni l'esistente (safe)
+            // If it already exists: keep the existing one (safe)
             if (existingText) {
                 dbg("format:error -> skip write (keeping existing)", fileAbs);
                 action = "skipped";
-                // dump sia del candidate (quello che stavi per scrivere) sia, se vuoi, dell'incoming
+                // dump both the candidate (what you were about to write) and, if you want, the incoming
                 const dumpedCandidate = await dumpBrokenJava(fileAbs, "candidate", candidateText);
                 dbg("format:error dump:candidate", dumpedCandidate);
                 const dumpedIncoming = await dumpBrokenJava(fileAbs, "incoming", incomingText);
@@ -171,9 +163,9 @@ export async function materializeGeneratedFiles(data, opts) {
                     skippedExisting,
                     addedImports,
                 });
-                return; // esce dalla lavorazione di questo file
+                return; // from processing this file
             }
-            // Se nuovo: per sicurezza skippa anche questo (evita di creare Java rotto)
+            // If new: for safety, skip this too (avoid creating broken Java)
             dbg("format:error -> skip write (new file)", fileAbs);
             action = "skipped";
             reports.push({

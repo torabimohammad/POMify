@@ -2,13 +2,7 @@
 import * as path from "path";
 import { promises as fsp } from "fs";
 import { parseJavaUnit } from "./parser/javaAst.js";
-/* ============================================================
- *  API
- * ========================================================== */
-/**
- * Scansiona le root fornite e costruisce un indice di tutte
- * le classi Java trovate, con metodi e (facoltativamente) locator.
- */
+// Scans the provided roots and builds an index of all Java classes found, with methods and (optionally) locators.
 export async function buildPOIndex(roots) {
     const classes = {};
     for (const root of roots) {
@@ -16,16 +10,12 @@ export async function buildPOIndex(roots) {
     }
     return { classes };
 }
-/**
- * Salva l'indice su disco in formato JSON (per caching).
- */
+// Save the index to disk in JSON format (for caching).
 export async function savePOIndex(indexPath, idx) {
     await fsp.mkdir(path.dirname(indexPath), { recursive: true });
     await fsp.writeFile(indexPath, JSON.stringify(idx, null, 2), "utf8");
 }
-/**
- * Carica un indice precedentemente salvato, se esiste.
- */
+// Loads a previously saved index, if it exists.
 export async function loadPOIndex(indexPath) {
     try {
         const txt = await fsp.readFile(indexPath, "utf8");
@@ -35,22 +25,18 @@ export async function loadPOIndex(indexPath) {
         return null;
     }
 }
-/* ============================================================
- *  Implementazione interna
- * ========================================================== */
 async function scanDirectory(dir, classes) {
     let entries;
     try {
         entries = await fsp.readdir(dir, { withFileTypes: true });
     }
     catch {
-        // cartella non leggibile / non esistente → ignora
         return;
     }
     for (const entry of entries) {
         const fullPath = path.join(dir, entry.name);
         if (entry.isDirectory()) {
-            // saltiamo directory "ovvie" da ignorare
+            // skip directories to ignore
             if (entry.name === "node_modules" ||
                 entry.name.startsWith(".") ||
                 entry.name === "out" ||
@@ -95,33 +81,24 @@ async function indexJavaFile(filePath, classes) {
             methods,
             locatorNames: [...cls.locatorNames],
         };
-        // Indizziamo sia per nome semplice che per FQN,
-        // come nel commento originale ("key: className or FQN").
+        // We index both by simple name and by FQN, as in the original comment (“key: className or FQN”).
         classes[className] = ci;
         if (fqn && fqn !== className) {
             classes[fqn] = ci;
         }
     }
 }
-/**
- * Costruisce una firma semplice per il metodo, stabile a piccoli cambi
- * di formattazione: usiamo solo nome + numero di parametri.
- *
- * In futuro potremo arricchirla con i tipi dei parametri/return se servisse.
- */
+// Build a simple signature for the method, stable with minor formatting changes: we only use name + number of parameters.
 function buildMethodSignature(m) {
     return `${m.name}/${m.paramCount}`;
 }
-/**
- * Hash molto semplice e deterministico basato sulla signature.
- * Non deve essere crittograficamente sicuro, solo stabile.
- */
+// Very simple and deterministic hash based on signature. It does not need to be cryptographically secure, just stable.
 function simpleHash(str) {
     let hash = 0;
     for (let i = 0; i < str.length; i++) {
         hash = (hash * 31 + str.charCodeAt(i)) | 0;
     }
-    // rappresentazione esadecimale concisa
+    // concise hexadecimal representation
     return hash.toString(16);
 }
 //# sourceMappingURL=indexer.js.map

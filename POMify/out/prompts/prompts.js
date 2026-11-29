@@ -52,8 +52,8 @@ export const SYSTEM = `
     - Tests import POs via {{basePackagePO}}... and live under {{basePackageTEST}}.
     `.trim();
 import { analyzeUiPhases } from "../analyzer/e2ePhases.js";
-export function buildUserE2E(poIndexJson, e2eText, baseName, basePackagePO, basePackageTEST) {
-    // 1) Analisi euristica delle fasi UI del test
+export function buildUserE2E(poIndexJson, e2eText, baseName, basePackagePO, basePackageTEST, intentContract = "") {
+    // 1) Heuristic analysis of the UI phases of the test
     const phases = analyzeUiPhases(e2eText);
     const phasesDescription = phases.length > 0
         ? phases
@@ -67,6 +67,7 @@ export function buildUserE2E(poIndexJson, e2eText, baseName, basePackagePO, base
             .join("\n")
         : "- (no phases detected; treat the whole flow as a single phase)";
     return `
+
 CONTEXT:
 You are a deterministic generator of Java Page Objects (POMs) and JUnit 5 E2E tests for Selenium WebDriver.
 
@@ -82,6 +83,7 @@ INPUT (Java E2E test source):
 \`\`\`java
 ${e2eText}
 \`\`\`
+${intentContract ? `\n${intentContract}\n` : ""}
 
 TASK:
 - Use ANALYZED_UI_PHASES as a hint to understand likely UI boundaries:

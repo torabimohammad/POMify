@@ -10,7 +10,7 @@ export function analyzeUiPhases(e2eSource) {
     let lineNo = 0;
     for (const line of lines) {
         const trimmed = line.trim();
-        // Split hard su navigazione esplicita
+        // Hard split on explicit navigation
         if (/driver\.(get|navigate\(\)\.to)\s*\(/.test(trimmed)) {
             if (current.locators.length > 0 || phases.length > 0) {
                 current.endLine = lineNo - 1;
@@ -33,7 +33,7 @@ export function analyzeUiPhases(e2eSource) {
     }
     current.endLine = lineNo - 1;
     phases.push(current);
-    // Se c’è una sola fase, prova split generico per transizione
+    // If there is only one phase, try a generic split for transition.
     return splitSinglePhaseOnTransition(phases, lines);
 }
 function extractLocator(line) {
@@ -63,31 +63,31 @@ function extractLocator(line) {
 function splitSinglePhaseOnTransition(phases, lines) {
     if (phases.length !== 1)
         return phases;
-    // Candidati: righe con click “forte” o submit-like
+    // Candidates: lines with a “strong” click or submit-like
     const candidateIdx = [];
     for (let i = 0; i < lines.length; i++) {
         const t = lines[i].trim();
         const isClick = /\.click\s*\(\s*\)\s*;?/.test(t) ||
             /\bclick\(\)/i.test(t);
         const isSubmitLike = /(submit|save|create|continue|next|confirm)/i.test(t);
-        // candidato = click; submit-like è solo un “boost” ma non è obbligatorio
+        // candidate = click; submit-like is just a “boost” but is not mandatory
         if (isClick) {
             candidateIdx.push(i);
             continue;
         }
-        // fallback: se non trovi click, ma trovi un submit-like esplicito, consideralo
+        // fallback: if you don't find a click, but you find an explicit submit-like, consider it
         if (isSubmitLike && /By\.(id|name|cssSelector|xpath)\(/.test(t)) {
             candidateIdx.push(i);
         }
     }
     if (candidateIdx.length === 0)
         return phases;
-    // Pre-estrai locators per riga per calcolare set before/after
+    // Pre-extract locators by row to calculate before/after sets
     const locByLine = lines.map((l) => extractLocator(l.trim()));
     const minLocatorsPerSide = 2;
-    const maxJaccardToSplit = 0.35; // più basso = più “diverse” le due metà
+    const maxJaccardToSplit = 0.35; // lower = the two halves are more “different”
     let bestCut = -1;
-    let bestScore = 1; // jaccard minimo
+    let bestScore = 1; // minimum jaccard
     for (const cut of candidateIdx) {
         const before = new Set();
         const after = new Set();
@@ -112,7 +112,7 @@ function splitSinglePhaseOnTransition(phases, lines) {
         return phases;
     if (bestScore > maxJaccardToSplit)
         return phases;
-    // Costruisci due fasi con locators coerenti
+    // Build two phases with consistent locators
     const beforeLocs = [];
     const afterLocs = [];
     for (let i = 0; i < locByLine.length; i++) {
@@ -124,7 +124,7 @@ function splitSinglePhaseOnTransition(phases, lines) {
         else
             afterLocs.push(loc);
     }
-    // Se dopo taglio non ci sono locator “veri”, non spezzare
+    // If there are no “real” locators after cutting, do not break
     if (afterLocs.length === 0)
         return phases;
     const phase = phases[0];

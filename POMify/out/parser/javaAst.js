@@ -1,15 +1,10 @@
 import * as javaParser from "java-parser";
 const { parse } = javaParser;
-/**
- * Entry point grezzo: parse → CST.
- */
+// Raw entry point: parse → CST
 export function parseJavaCst(source) {
     return parse(source);
 }
-/**
- * Entry point “vero” che useremo nel resto del codice:
- * da sorgente Java → package, imports, classi, metodi, locator.
- */
+// The “true” entry point that we will use in the rest of the code: from Java source → package, imports, classes, methods, locator.
 export function parseJavaUnit(source, filePath) {
     const cst = parseJavaCst(source);
     const rootChildren = cst.children ?? {};
@@ -22,9 +17,7 @@ export function parseJavaUnit(source, filePath) {
     const classes = extractClasses(ordinary, source, filePath);
     return { packageName, imports, classes };
 }
-/**
- * Utility di debug: piccola outline del CST.
- */
+// Little cst outline
 export function cstOutline(cst, maxDepth = 2) {
     const lines = [];
     function walk(node, depth, label) {
@@ -49,12 +42,7 @@ export function cstOutline(cst, maxDepth = 2) {
     walk(cst, 0, "compilationUnit");
     return lines.join("\n");
 }
-/* ============================================================
- *  Helpers interni
- * ========================================================== */
-/**
- * Estrae il nome del package: com.example.pages
- */
+// Extract name package
 function extractPackageName(ordinary) {
     const pkgArr = ordinary.children?.packageDeclaration;
     if (!pkgArr || pkgArr.length === 0)
@@ -66,11 +54,7 @@ function extractPackageName(ordinary) {
         return undefined;
     return parts.join(".");
 }
-/**
- * Estrae tutte le import come testo originale ("import ...;").
- * Qui utilizziamo la location del nodo CST per ritagliare la substring
- * dal sorgente, così non dobbiamo ricostruire a mano static/* ecc.
- */
+// Extract original imports
 function extractImports(ordinary, source) {
     const impNodes = ordinary.children?.importDeclaration ?? [];
     const result = [];
@@ -85,9 +69,7 @@ function extractImports(ordinary, source) {
     }
     return result;
 }
-/**
- * Estrae classi, metodi e locator.
- */
+// Extract classes
 function extractClasses(ordinary, source, filePath) {
     const typeDecls = ordinary.children?.typeDeclaration ?? [];
     const classes = [];
@@ -133,9 +115,7 @@ function extractClasses(ordinary, source, filePath) {
     }
     return classes;
 }
-/**
- * Estrae tutti i metodi (NO costruttori) da una classBody.
- */
+// Extract methods but no constructors
 function extractMethodsFromClassBody(body) {
     const result = [];
     const bodyDecls = body.children?.classBodyDeclaration ?? [];
@@ -146,14 +126,12 @@ function extractMethodsFromClassBody(body) {
         const mChildren = member.children ?? {};
         const methodDecl = mChildren.methodDeclaration?.[0];
         if (!methodDecl) {
-            // Qui potremmo avere constructorDeclaration, nested class, ecc. → li ignoriamo.
             continue;
         }
         const header = methodDecl.children?.methodHeader?.[0];
         const declarator = header?.children?.methodDeclarator?.[0];
         const idToken = declarator?.children?.Identifier?.[0];
         const name = idToken?.image ?? "anonymous";
-        // Conta i parametri (formalParameterList → formalParameter* + lastFormalParameter?).
         let paramCount = 0;
         const fplNode = declarator?.children?.formalParameterList?.[0];
         if (fplNode) {
@@ -167,16 +145,7 @@ function extractMethodsFromClassBody(body) {
     }
     return result;
 }
-/**
- * Estrae i nomi dei campi che sembrano locator (By...)
- * dalla classBody.
- *
- * Strategia:
- *  - cerchiamo fieldDeclaration
- *  - prendiamo il testo originale del campo
- *  - se contiene "By." lo consideriamo un locator
- *  - estraiamo il nome delle variabili dichiarate.
- */
+// Extract locators (via "By...")
 function extractLocatorsFromClassBody(body, source) {
     const names = [];
     const bodyDecls = body.children?.classBodyDeclaration ?? [];
@@ -189,11 +158,10 @@ function extractLocatorsFromClassBody(body, source) {
         if (!fieldDecl)
             continue;
         const fieldText = sliceText(source, fieldDecl) ?? "";
-        // Heuristica semplice: consideriamo locator solo i campi che usano "By."
+        // Simple heuristic: only locator with field "By."
         if (!/\bBy\s*\./.test(fieldText)) {
             continue;
         }
-        // fieldDeclaration → unannType variableDeclaratorList ';'
         const vdl = fieldDecl.children?.variableDeclaratorList?.[0];
         const varDecls = vdl?.children?.variableDeclarator ?? [];
         for (const vd of varDecls) {
@@ -208,10 +176,7 @@ function extractLocatorsFromClassBody(body, source) {
     }
     return names;
 }
-/**
- * Ritaglia dal sorgente il testo coperto da un nodo CST
- * usando la sua location (startOffset / endOffset).
- */
+// Extracts the text covered by a CST node from the source using its location (startOffset / endOffset)
 function sliceText(source, node) {
     if (!node || typeof node !== "object")
         return undefined;

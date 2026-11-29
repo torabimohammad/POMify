@@ -105,7 +105,7 @@ export function buildMaterializeReportMarkdown(wsRoot, cfg, kind, baseName, summ
     tests.sort(sorter);
     unknown.sort(sorter);
     const lines = [];
-    lines.push(`# GT-o-POM report`);
+    lines.push(`# POMify report`);
     lines.push(``);
     lines.push(`**Kind:** \`${kind}\``);
     lines.push(`**Input:** \`${baseName}\``);
@@ -149,12 +149,27 @@ async function showReportMarkdown(md) {
     });
     await vscode.window.showTextDocument(doc, { preview: false });
 }
-export async function showMaterializeReportUI(wsRoot, cfg, kind, baseName, summary) {
-    const md = buildMaterializeReportMarkdown(wsRoot, cfg, kind, baseName, summary);
+export async function showMaterializeReportUI(wsRoot, cfg, kind, baseName, summary, intent) {
+    let md = buildMaterializeReportMarkdown(wsRoot, cfg, kind, baseName, summary);
+    if (intent?.markdown)
+        md += "\n" + intent.markdown;
     const c = summarizeReports(summary);
-    const shortMsg = `GT-o-POM: pages=${summary.pages}, tests=${summary.tests} | ` +
+    let shortMsg = `POMify: pages=${summary.pages}, tests=${summary.tests} | ` +
         `created=${c.created}, merged=${c.merged}, overwritten=${c.overwritten}, skipped=${c.skipped}`;
-    const action = await vscode.window.showInformationMessage(shortMsg, "Open report", "Copy report");
+    const verdicts = intent?.verdicts ?? [];
+    const violated = verdicts.includes("violated");
+    const review = verdicts.includes("review");
+    if (verdicts.length) {
+        shortMsg += violated
+            ? " | Test meaning NOT kept: see report"
+            : review
+                ? " | Test meaning: please review"
+                : verdicts.every((v) => v === "preserved")
+                    ? " | Test meaning kept"
+                    : "";
+    }
+    const show = violated ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+    const action = await show(shortMsg, "Open report", "Copy report");
     if (action === "Open report") {
         await showReportMarkdown(md);
     }

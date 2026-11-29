@@ -10,30 +10,25 @@ export function extractFields(src) {
     }
     return fields;
 }
-/**
- * Trova la posizione giusta dove inserire nuovi fields:
- *  - prima del primo costruttore, se c'è
- *  - altrimenti prima del primo metodo
- *  - altrimenti subito prima della '}' finale della classe
- */
+//Find the right place to insert new fields
 export function findFieldInsertPos(src) {
-    // 1) Prima del costruttore
+    // 1) Before constructors
     const ctorMatch = src.match(RE_CTOR);
     if (ctorMatch && ctorMatch.index !== undefined) {
         return ctorMatch.index;
     }
-    // 2) Prima del primo metodo (testata)
+    // Before methods
     RE_METHOD_HEADER_BLOCK.lastIndex = 0;
     const m = RE_METHOD_HEADER_BLOCK.exec(src);
     if (m && m.index !== undefined) {
         return m.index;
     }
-    // 3) Fallback: prima della '}' finale
+    // 3) As fallback: before the final '}'
     const endMatch = src.match(RE_CLASS_CLOSE);
     if (endMatch && endMatch.index !== undefined) {
         return src.lastIndexOf(endMatch[0]);
     }
-    // Ultimo fallback: fine file
+    // Last fallback = end of file
     return src.length;
 }
 //# sourceMappingURL=mergeJava.fields.js.map

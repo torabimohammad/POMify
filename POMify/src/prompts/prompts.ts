@@ -60,7 +60,8 @@ export function buildUserE2E(
   e2eText: string,
   baseName: string,
   basePackagePO: string,
-  basePackageTEST: string
+  basePackageTEST: string,
+  intentContract = ""
 ): string {
   // 1) Heuristic analysis of the UI phases of the test
   const phases = analyzeUiPhases(e2eText);
@@ -98,6 +99,7 @@ INPUT (Java E2E test source):
 \`\`\`java
 ${e2eText}
 \`\`\`
+${intentContract ? `\n${intentContract}\n` : ""}
 
 TASK:
 - Use ANALYZED_UI_PHASES as a hint to understand likely UI boundaries:

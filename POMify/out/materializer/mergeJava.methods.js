@@ -13,7 +13,7 @@ export function buildExistingMethodSignatures(src) {
         }
     }
     catch {
-        // fallback vuoto: considererà tutto "nuovo"
+        // all new
     }
     return set;
 }
@@ -30,21 +30,18 @@ export function tryGetFirstClassName(src) {
         return null;
     }
 }
-/**
- * Robust method extraction (no false positives on if/for)
- */
+// Extraction methods
 export function extractMethodBlocksRobust(src, className) {
     const blocks = [];
     RE_METHOD_HEADER_BLOCK.lastIndex = 0;
     for (const m of src.matchAll(RE_METHOD_HEADER_BLOCK)) {
         const startIdx = m.index;
         const methodName = (m[1] ?? "").trim();
-        // Extra-hardening: evita match strani
         if (!methodName || RESERVED.has(methodName))
             continue;
         if (className && methodName === className)
             continue;
-        // trova la prima '{' a partire da startIdx (dovrebbe essere quella del metodo)
+        // find the first '{' starting from startIdx (it should be the one from the method)
         const braceStart = src.indexOf("{", startIdx);
         if (braceStart === -1)
             continue;
@@ -52,10 +49,10 @@ export function extractMethodBlocksRobust(src, className) {
         if (endIdx === -1)
             continue;
         const methodText = src.slice(startIdx, endIdx);
-        // signature: parse euristico da header (fino alla prima '{')
+        // signature:  parsed heuristically from header (up to the first '{')
         const header = methodText.split("{", 1)[0];
         const sig = parseMethodHeaderSignature(header);
-        // Se il parser euristico fallisce, non aggiungiamo (safe)
+        // If the heuristic parser fails, we do not add (safe)
         if (!sig) {
             blocks.push({ text: methodText, sig: null });
             continue;
@@ -68,11 +65,7 @@ export function extractMethodBlocksRobust(src, className) {
     }
     return blocks;
 }
-/**
- * Trova la fine del blocco '{}' che inizia con '{' a braceStart,
- * ignorando brace dentro stringhe, char e commenti.
- * Ritorna l'indice end (esclusivo) del blocco, cioè posizione dopo la '}' finale.
- */
+// Find the end of the '{}' block that starts with '{' at braceStart, ignoring braces inside strings, characters, and comments. Return the end index (exclusive) of the block, i.e., the position after the final '}'.
 export function findMatchingBraceEnd(src, braceStart) {
     let i = braceStart;
     let depth = 0;
@@ -145,15 +138,12 @@ export function findMatchingBraceEnd(src, braceStart) {
     }
     return -1;
 }
-/**
- * Parsing euristico della signature a partire dall'header del metodo
- * (fino alla prima '{'): estrae nome e numero parametri.
- */
+// Heuristic parsing of the signature
 export function parseMethodHeaderSignature(header) {
     const parIdx = header.indexOf("(");
     if (parIdx === -1)
         return null;
-    // nome metodo immediatamente prima di '('
+    // method name immediately before '('
     let i = parIdx - 1;
     while (i >= 0 && /\s/.test(header[i]))
         i--;
@@ -168,7 +158,7 @@ export function parseMethodHeaderSignature(header) {
         return null;
     if (RESERVED.has(name))
         return null;
-    // param list "(...)" bilanciando parentesi
+    // param list "(...)"" balancing parentheses
     let depth = 0;
     let j = parIdx;
     let endPar = -1;

@@ -43,6 +43,23 @@ After generating files, GT-o-POM shows a summary and a report containing:
 - created / merged / overwritten / skipped files,
 - basic merge statistics.
 
+### 5) Test meaning check (keep test intent)
+A refactored test can compile and pass while checking less than the original. POMify now checks this.
+
+- **Before generation:** POMify reads the original test and lists every step (open URL, click, type, select)
+  and every check (assertion: expected value, element, kind of comparison). This list is added to the prompt
+  as an `INTENT_CONTRACT`, so the model knows what it must keep.
+- **After generation:** POMify reads the refactored test and follows each call into the Page Objects
+  (also `@FindBy` fields and fluent chains). It compares the two lists and reports:
+  - a **step map**: original step → line in the refactored test → Page Object method,
+  - problems: missing steps or checks, changed test data, changed expected values, weaker checks
+    (for example `equals` → `contains`, or a fixed table row → "any row"), changed locators,
+    calls to methods that do not exist.
+- The result (`preserved` / `review` / `violated`) is shown in the notification and in the report.
+  The full result is saved as JSON in `.gtopom/intent/<TestName>.json`.
+
+The check reads code only; it does not run the browser. Code is in `src/intent/`. Unit tests: `npm run test:unit`.
+
 ---
 
 ## Requirements
@@ -83,6 +100,12 @@ This extension contributes the following settings (via `contributes.configuratio
 - `gtopom.forceOverwrite` (default: `false`) — Overwrite files instead of merging
 - `gtopom.debug` (default: `false`) — Extra logs / debug dumps during materialization
 - `gtopom.standardThreshold` (default: `0.72`, range: `0..1`) — Similarity threshold for reusing an existing Page Object
+
+### Test meaning
+- `gtopom.intentContract` (default: `true`) — Add the steps and checks of the original test to the prompt
+- `gtopom.intentCheck` (default: `true`) — After generation, compare the refactored test with the original and report problems
+
+Turn both off to get the original POMify behaviour (useful for comparisons in experiments).
 
 ---
 
