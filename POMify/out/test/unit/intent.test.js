@@ -97,6 +97,11 @@ suite("intent: hand-made changes to the good output", () => {
         const [c] = readClasses(`class S { public static final String vis = "public"; }`, "S.java");
         assert.strictEqual(c.fields[0].initializer, `"public"`);
     });
+    test("an output that is just the original test is not 'kept'", () => {
+        const r = checkIntent(projectFrom("base"), ORIGINAL(), ORIGINAL().replace("class AddUserTest", "class AddUserTestPOMTest"));
+        assert.strictEqual(r.verdict, "review");
+        assert.ok(r.issues.some((i) => i.code === "not-refactored"));
+    });
     test("calling a method that does not exist is reported", () => {
         const r = variant(`usersPage.navigateToUsersPage();`, `usersPage.openUsers();`);
         assert.ok(r.issues.some((i) => i.code === "unresolved-call"));

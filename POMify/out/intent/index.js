@@ -124,7 +124,7 @@ export function checkIntent(project, originalSource, generatedSource, generatedF
             verdict: "unverifiable",
             originalTest: original?.testClass ?? "?",
             generatedTest: generated?.testClass ?? "?",
-            counts: { originalSteps: 0, originalChecks: 0, kept: 0, changed: 0, missing: 0, extra: 0 },
+            counts: { directSteps: 0, originalSteps: 0, originalChecks: 0, kept: 0, changed: 0, missing: 0, extra: 0 },
             stepMap: [],
             extra: [],
             issues: [{ severity: "warning", code: "no-class", message: "Could not find a test class to compare." }],

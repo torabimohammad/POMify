@@ -255,7 +255,22 @@ export function compareTraces(original, generated) {
         const severity = x.summary.startsWith("clear ") ? "info" : "warning";
         issues.push({ severity, code: "extra-step", message: `Extra step not in the original test (line ${x.line}): ${x.summary}` });
     }
+    // Steps of the test itself that still use Selenium directly (not moved into a Page Object).
+    // Without this, an output that is just the original test would look "kept".
+    const ownSteps = gEv.filter((e) => e.type === "action" && e.where.cls === generated.testClass);
+    const direct = ownSteps.filter((e) => e.via.length === 0);
+    if (direct.length) {
+        const all = direct.length === ownSteps.length;
+        issues.push({
+            severity: "warning",
+            code: all ? "not-refactored" : "selenium-in-test",
+            message: all
+                ? `The refactored test does not use Page Objects: all ${direct.length} steps still call Selenium directly in the test.`
+                : `${direct.length} of ${ownSteps.length} steps still call Selenium directly in the test (lines ${[...new Set(direct.map((d) => d.where.line))].join(", ")}).`,
+        });
+    }
     const counts = {
+        directSteps: direct.length,
         originalSteps: oEv.filter((e) => e.type === "action").length,
         originalChecks: oEv.filter((e) => e.type === "check").length,
         kept: stepMap.filter((x) => x.status === "kept").length,
