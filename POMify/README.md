@@ -94,6 +94,8 @@ This extension contributes the following settings (via `contributes.configuratio
 
 ### OpenAI model
 - `API_Engine.model` (default: `gpt-4.1-mini`) — OpenAI model used by the extension
+- `gtopom.requestTimeoutMinutes` (default: `10`) — How long to wait for one model answer (`0` = no limit). Slow local models may need more.
+- `gtopom.requestRetries` (default: `2`) — How often a failed or timed-out call is sent again. Each retry starts from zero; use `0` for slow local models.
 
 ### Materialization behavior
 - `gtopom.safeMerge` (default: `true`) — Merge into existing files (non-destructive)

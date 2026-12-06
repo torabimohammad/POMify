@@ -71,6 +71,10 @@ function getConfiguration() {
         standardThreshold: Number(cfg.get("gtopom.standardThreshold") ?? 0.72),
         intentContract: cfg.get("gtopom.intentContract") ?? true,
         intentCheck: cfg.get("gtopom.intentCheck") ?? true,
+        // local models (Ollama) can need more than the openai SDK default of 10 minutes
+        // 0 = no time limit
+        requestTimeoutMinutes: Math.max(0, Number(cfg.get("gtopom.requestTimeoutMinutes") ?? 10)),
+        requestRetries: Math.max(0, Math.floor(Number(cfg.get("gtopom.requestRetries") ?? 2))),
     };
 }
 // Check the editor
@@ -99,25 +103,47 @@ function extractJSON(text) {
     }
     return JSON.parse(text.slice(start, end + 1));
 }
+// Largest timer value Node accepts (about 24 days): used for "no time limit".
+const NO_TIME_LIMIT_MS = 2_147_483_647;
 // Call the OpenAI Model
 async function callModel(client, OpenAI_model, systemPrompt, userPrompt) {
-    const resp = await client.responses.create({
+    // Streaming: the answer arrives piece by piece. Without it, a slow (local) model
+    // sends nothing for minutes and Node's fetch gives up after 5 minutes.
+    const stream = await client.responses.create({
         model: OpenAI_model,
         temperature: 0,
         input: [
             { role: "system", content: systemPrompt },
             { role: "user", content: userPrompt },
         ],
+        stream: true,
     });
-    const text = resp.output_text ?? "";
-    return extractJSON(text);
+    let text = "";
+    let finalText;
+    for await (const event of stream) {
+        if (event.type === "response.output_text.delta") {
+            text += event.delta;
+        }
+        else if (event.type === "response.completed") {
+            finalText = event.response.output_text;
+        }
+        else if (event.type === "response.failed" || event.type === "error") {
+            throw new Error(`Model call failed: ${JSON.stringify(event)}`);
+        }
+    }
+    const raw = finalText || text;
+    return { data: extractJSON(raw), raw };
 }
 // Generate files
 async function generate(kind, ctx, sourceText, baseName, inputFile) {
     const wsRoot = getWorkspaceRoot();
     const cfg = getConfiguration();
     const key = await getOpenAIKey(ctx);
-    const openai = new OpenAI({ apiKey: key });
+    const openai = new OpenAI({
+        apiKey: key,
+        timeout: cfg.requestTimeoutMinutes > 0 ? cfg.requestTimeoutMinutes * 60 * 1000 : NO_TIME_LIMIT_MS,
+        maxRetries: cfg.requestRetries,
+    });
     const runId = new Date().toISOString();
     // "AddUserTest.java" -> "AddUserTest" (the prompt adds "POMTest" to this name)
     const testBaseName = baseName.replace(/\.java$/i, "");
@@ -173,7 +199,29 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
     }
     const userPrompt = buildUserE2E(poIndexJson, sourceText, testBaseName, cfg.basePackagePO, cfg.basePackageTEST, intentContract);
     trace(runId, "llm:prompt", { systemChars: systemPrompt.length, userChars: userPrompt.length });
-    const data = await callModel(openai, cfg.OpenAI_model, systemPrompt, userPrompt);
+    // A record of every run is saved in .gtopom/runs/ (model, settings, time, raw answer, result).
+    const record = {
+        test: testBaseName,
+        model: cfg.OpenAI_model,
+        intentContract: cfg.intentContract,
+        intentCheck: cfg.intentCheck,
+        startedAt: runId,
+        promptChars: systemPrompt.length + userPrompt.length,
+    };
+    const started = Date.now();
+    let data;
+    try {
+        const answer = await callModel(openai, cfg.OpenAI_model, systemPrompt, userPrompt);
+        record.modelSeconds = Math.round((Date.now() - started) / 1000);
+        record.rawAnswer = answer.raw;
+        data = answer.data;
+    }
+    catch (e) {
+        record.modelSeconds = Math.round((Date.now() - started) / 1000);
+        record.error = String(e?.message ?? e);
+        await saveRunRecord(wsRoot, record);
+        throw e;
+    }
     trace(runId, "llm:parsed", {
         hasFiles: Array.isArray(data?.files),
         filesCount: Array.isArray(data?.files) ? data.files.length : 0,
@@ -196,7 +244,22 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
     const summary = await materializeGeneratedFiles(data, opts);
     trace(runId, "materialize:done", summary);
     const intent = cfg.intentCheck ? await runIntentCheck(wsRoot, sourceText, summary, runId) : [];
+    record.totalSeconds = Math.round((Date.now() - started) / 1000);
+    record.files = (summary.reports ?? []).map((r) => ({ file: path.relative(wsRoot, r.filePath), action: r.action }));
+    record.verdicts = intent.map((r) => ({ test: r.generatedTest, verdict: r.verdict, issues: r.issues.length }));
+    await saveRunRecord(wsRoot, record);
     return { summary, intent };
+}
+async function saveRunRecord(wsRoot, record) {
+    try {
+        const dir = path.join(wsRoot, ".gtopom", "runs");
+        await fs.mkdir(dir, { recursive: true });
+        const stamp = record.startedAt.replace(/[:.]/g, "-");
+        await fs.writeFile(path.join(dir, `${record.test}-${stamp}.json`), JSON.stringify(record, null, 2), "utf8");
+    }
+    catch {
+        // a missing record must never break the conversion
+    }
 }
 // Direction 1: compare the original test with each written test file (after merging with existing Page Objects).
 async function runIntentCheck(wsRoot, sourceText, summary, runId) {

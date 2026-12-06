@@ -105,6 +105,18 @@
           "type": "boolean",
           "default": true,
           "description": "After generation, check that the refactored test keeps the steps, values and checks of the original test. Results go to the report and to .gtopom/intent/."
+        },
+        "gtopom.requestTimeoutMinutes": {
+          "type": "number",
+          "default": 10,
+          "minimum": 0,
+          "description": "How many minutes to wait for one model answer. 0 = no limit. Slow local models (e.g. Ollama on CPU) may need more than 10."
+        },
+        "gtopom.requestRetries": {
+          "type": "number",
+          "default": 2,
+          "minimum": 0,
+          "description": "How many times a failed or timed-out model call is sent again. Each retry starts from zero, so for slow local models 0 is better."
         }
       }
     }
