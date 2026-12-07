@@ -151,6 +151,24 @@ suite("intent: other code styles", () => {
         assert.ok(c.includes("extends BaseTest"));
         assert.ok(c.includes(`C1. assertEquals`));
         assert.ok(c.includes(`"user@test.com"`));
+        assert.ok(c.includes("Keep the direction of every check"));
+        assert.ok(c.includes("Keep fixed positions"));
+    });
+    test("real 14B output: negated Page Object method flips the check (DeletePostTest)", () => {
+        // isPostDeleted() returns !contains(...), the test still uses assertFalse -> the check is reversed.
+        const dir = path.join(FIX, "inverted");
+        const original = readFileSync(path.join(dir, "DeletePostTest.java.txt"), "utf8");
+        const generated = readFileSync(path.join(dir, "DeletePostTestPOMTest.java"), "utf8");
+        const r = checkIntent(projectFrom("base", "inverted"), original, generated);
+        assert.strictEqual(r.verdict, "violated");
+        assert.ok(r.issues.some((i) => i.code === "weakened" && /opposite/.test(i.message)), JSON.stringify(r.issues, null, 2));
+        // the same output with the negation removed keeps the meaning
+        const page = readFileSync(path.join(dir, "ContentPage.java"), "utf8").replace("return !pagesTable", "return pagesTable");
+        const p = projectFrom("base");
+        p.add(readClasses(page, "ContentPage.java"));
+        p.add(readClasses(readFileSync(path.join(dir, "LoginPage.java"), "utf8"), "LoginPage.java"));
+        const fixed = checkIntent(p, original, generated);
+        assert.notStrictEqual(fixed.verdict, "violated", JSON.stringify(fixed.issues, null, 2));
     });
 });
 //# sourceMappingURL=intent.test.js.map
