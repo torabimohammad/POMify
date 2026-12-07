@@ -473,6 +473,16 @@ export class Evaluator {
             if (tid === "String" && name === "valueOf" && e.args[0]) {
                 return this.eval(e.args[0], frame);
             }
+            if (tid === "String" && name === "format" && e.args[0]) {
+                // String.format("//tr[%d]/td[%s]", row, col): fill in the values so the locator can be compared
+                const fmt = this.eval(e.args[0], frame);
+                if (fmt.k === "lit") {
+                    const args = e.args.slice(1).map((a) => this.eval(a, frame));
+                    let i = 0;
+                    const text = fmt.v.replace(/%(\d+\$)?[-#+ 0,(]*\d*(\.\d+)?[sdfbcxX]/g, () => valText(args[i++]));
+                    return { k: "lit", v: text.replace(/%%/g, "%"), origin: frame.clsName };
+                }
+            }
             if (tid === "Integer" && name === "parseInt" && e.args[0]) {
                 return this.eval(e.args[0], frame);
             }

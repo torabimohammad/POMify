@@ -144,6 +144,25 @@ suite("intent: other code styles", () => {
         const r = checkIntent(p, original, generated);
         assert.strictEqual(r.verdict, "preserved", JSON.stringify(r.issues, null, 2));
     });
+    test("String.format locators are filled in", () => {
+        const p = projectFrom("base");
+        p.add(readClasses(`
+      public class Rows {
+        private WebDriver driver;
+        public Rows(WebDriver driver) { this.driver = driver; }
+        public void openRow(int row) { driver.findElement(By.xpath(String.format("//table/tbody/tr[%d]/td[3]/a", row))).click(); }
+      }`, "Rows.java"));
+        const original = `
+      public class T extends BaseTest {
+        @Test public void t() { driver.findElement(By.xpath("//table/tbody/tr[3]/td[3]/a")).click(); }
+      }`;
+        const generated = `
+      public class TPOM extends BaseTest {
+        @Test public void t() { new Rows(driver).openRow(3); }
+      }`;
+        const r = checkIntent(p, original, generated);
+        assert.strictEqual(r.verdict, "preserved", JSON.stringify(r.issues, null, 2));
+    });
     test("contract lists steps, checks and values", () => {
         const t = extractIntent(projectFrom("base"), ORIGINAL());
         const c = buildIntentContract(t);
