@@ -54,6 +54,7 @@ export const SYSTEM =
     `.trim();
 
 import { analyzeUiPhases } from "../analyzer/e2ePhases.js";
+import { PAGE_CONTEXT_RULES } from "../suite/pageContext.js";
 
 export function buildUserE2E(
   poIndexJson: string,
@@ -61,7 +62,8 @@ export function buildUserE2E(
   baseName: string,
   basePackagePO: string,
   basePackageTEST: string,
-  intentContract = ""
+  intentContract = "",
+  pageContext = "" // Direction 2: short summary of the existing Page Objects (replaces the JSON index)
 ): string {
   // 1) Heuristic analysis of the UI phases of the test
   const phases = analyzeUiPhases(e2eText);
@@ -87,11 +89,18 @@ export function buildUserE2E(
 CONTEXT:
 You are a deterministic generator of Java Page Objects (POMs) and JUnit 5 E2E tests for Selenium WebDriver.
 
-PO_INDEX (JSON of existing POMs and tests):
+${pageContext
+  ? `PO_INDEX = EXISTING_PAGE_OBJECTS (every Page Object of this project, its locators, and what each method does):
+\`\`\`text
+${pageContext}
+\`\`\`
+${PAGE_CONTEXT_RULES}
+`
+  : `PO_INDEX (JSON of existing POMs and tests):
 \`\`\`json
 ${poIndexJson}
 \`\`\`
-
+`}
 ANALYZED_UI_PHASES (heuristic segmentation of the UI flow in the E2E test):
 ${phasesDescription}
 

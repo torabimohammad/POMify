@@ -109,6 +109,20 @@ This extension contributes the following settings (via `contributes.configuratio
 
 Turn both off to get the original POMify behaviour (useful for comparisons in experiments).
 
+### Suite context
+- `gtopom.pageContext` (default: `true`) — Tell the model which Page Objects already exist: each class once, its
+  locators, and the UI steps every public method really does (e.g. `login(String username, String password) -> type
+  {username} into id:jsusername; ...`), plus rules for safe reuse. This replaces the JSON index (names only), which
+  grows with the suite and can become too big for a local model. Turn it off to send the original JSON index.
+- `gtopom.suiteCheck` (default: `true`) — Before any file is written, check the model's answer against the existing
+  suite (as it will be after the merge): the test calls a Page Object method or class that does not exist, the test
+  reuses an existing method that does other steps (another element), steps of the original test are not done, or the
+  answer contains a new version of an existing method (the merge would drop it silently). If there are problems, the
+  model is asked **once** more with the exact problem list, and the better of the two answers is used. The problems
+  and the second answer are saved in the run record (`.gtopom/runs/`).
+- `gtopom.addPageObjectImports` (default: `true`) — After writing, add missing `import <pages>.<Class>;` lines to
+  the new tests for every Page Object class they use (no model call).
+
 ---
 
 ## Usage

@@ -439,6 +439,16 @@ export class Evaluator {
 
   testClassName = "";
 
+  // Direction 2: run one method of an object with unknown parameter values ({name}) and return what it returns.
+  // The UI actions it does are collected in this.events (used to describe existing Page Objects to the model).
+  runMethod(cls: JavaClass, m: JavaMethod, self: Val): Val | undefined {
+    const env: Env = new Map();
+    for (const p of m.params) {env.set(p, { k: "sym", name: p });}
+    const frame: Frame = { env, self, clsName: cls.name, via: [] };
+    this.where = { cls: cls.name, method: m.name, line: 0, text: "" };
+    return this.withDepth(() => this.execBody(m, frame));
+  }
+
   private evalCall(e: Extract<Expr, { t: "call" }>, frame: Frame): Val {
     const name = e.name;
     // --- assertions ---

@@ -101,6 +101,21 @@
           "default": true,
           "description": "Add the list of steps and checks of the original test to the prompt (the model must keep them)."
         },
+        "gtopom.pageContext": {
+          "type": "boolean",
+          "default": true,
+          "description": "Tell the model which Page Objects already exist, with their locators and the UI steps each method does (short text). Off = original POMify JSON index (names only)."
+        },
+        "gtopom.suiteCheck": {
+          "type": "boolean",
+          "default": true,
+          "description": "Before writing files, check the model's answer against the existing suite: called methods that do not exist, reused methods that do other steps, skipped steps, new versions of existing methods. If there are problems, ask the model once more (one extra call at most) and keep the better answer."
+        },
+        "gtopom.addPageObjectImports": {
+          "type": "boolean",
+          "default": true,
+          "description": "Add missing 'import <pages>.<Class>;' lines to the written tests for every Page Object class they use."
+        },
         "gtopom.intentCheck": {
           "type": "boolean",
           "default": true,

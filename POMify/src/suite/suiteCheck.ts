@@ -1,0 +1,279 @@
+// src/suite/suiteCheck.ts
+// Direction 2, fix 2: check the model's answer against the suite BEFORE any file is written.
+//
+// Experiment 03 showed that with a short list of existing Page Objects the model often writes too little:
+//   - the test calls Page Object methods that the model never wrote (it thinks they exist),
+//   - the test reuses an existing method that does other steps (wrong element),
+//   - the model stops after login and leaves the rest as a comment,
+//   - the model writes a new version of an existing method, which POMify's merge silently drops.
+// Here we find these problems on "the project as it will be after the merge" (existing classes + the answer,
+// merged like mergeJavaNonDestructive does: existing methods/fields win). The messages are written so that they
+// can be sent back to the model once (one extra model call at most).
+//
+// Also here: add missing imports of Page Object classes to a test file (a mechanical fix, no model call).
+
+import { blankComments, readClasses, type JavaClass } from "../intent/javaText.js";
+import { Project } from "../intent/evaluate.js";
+import { checkIntent, type IntentReport } from "../intent/index.js";
+import { formatPage, summarizePage } from "./pageContext.js";
+
+export type SuiteProblemKind = "missing-method" | "unknown-class" | "wrong-reuse" | "skipped-step" | "conflict" | "no-test";
+
+export interface SuiteProblem {
+  kind: SuiteProblemKind;
+  message: string; // written for the model (and for the report)
+  member?: string; // for a method conflict: "Class.method"
+}
+
+export interface AnswerFile {
+  path: string;
+  content: string;
+}
+
+export interface AnswerCheck {
+  problems: SuiteProblem[];
+  report?: IntentReport; // meaning check of the answer's test on the merged project
+  testClass?: string;
+}
+
+const norm = (s: string) => blankComments(s).replace(/\s+/g, "");
+const key = (name: string, argc: number) => `${name}/${argc}`;
+
+// Copy of the project with the answer's classes merged in, like POMify's merge does:
+// a new class is added; for an existing class only methods (name + parameter count) and fields that are new are added.
+export function mergeAnswerIntoProject(base: Project, files: AnswerFile[]): { project: Project; conflicts: SuiteProblem[]; existing: Set<string> } {
+  const project = new Project();
+  const existing = new Set<string>(); // "Class.method" that existed before this answer
+  for (const [name, c] of base.classes) {
+    project.classes.set(name, c);
+    for (const m of c.methods) {existing.add(`${name}.${m.name}`);}
+  }
+  const conflicts: SuiteProblem[] = [];
+  for (const f of files) {
+    if (typeof f?.content !== "string" || !/\.java$/i.test(f.path ?? "")) {continue;}
+    let classes: JavaClass[];
+    try {
+      classes = readClasses(f.content, f.path);
+    } catch {
+      continue;
+    }
+    for (const c of classes) {
+      const old = project.classes.get(c.name);
+      if (!old || old.methods.length + old.fields.length === 0) {
+        project.classes.set(c.name, c);
+        continue;
+      }
+      if (/@(Test|ParameterizedTest|RepeatedTest)\b/.test(c.source) && !/@(Test|ParameterizedTest|RepeatedTest)\b/.test(old.source)) {
+        continue;
+      }
+      const oldMethods = new Map(old.methods.map((m) => [key(m.name, m.params.length), m]));
+      const oldFields = new Map(old.fields.map((x) => [x.name, x]));
+      const addMethods = [];
+      for (const m of c.methods) {
+        if (m.isConstructor) {continue;}
+        const o = oldMethods.get(key(m.name, m.params.length));
+        if (!o) {
+          addMethods.push(m);
+        } else if (norm(o.body) !== norm(m.body)) {
+          conflicts.push({
+            kind: "conflict",
+            member: `${c.name}.${m.name}`,
+            message: `${c.name}.${m.name}(${m.params.join(", ")}) already exists and does other steps than your version. Your version is NOT used (existing methods are never changed). If you need your steps, give the method a NEW name and call that name.`,
+          });
+        }
+      }
+      const addFields = [];
+      for (const x of c.fields) {
+        const o = oldFields.get(x.name);
+        if (!o) {
+          addFields.push(x);
+        } else if ((o.initializer ?? "") !== "" && x.initializer !== undefined && norm(o.initializer ?? "") !== norm(x.initializer)) {
+          conflicts.push({
+            kind: "conflict",
+            message: `Field ${c.name}.${x.name} already exists with another value (${(o.initializer ?? "").trim()}). Your value (${x.initializer.trim()}) is NOT used. Use a NEW field name for another element.`,
+          });
+        }
+      }
+      // keep the existing source for existing members; new members keep their own offsets (only line numbers may be off)
+      project.classes.set(c.name, { ...old, fields: [...old.fields, ...addFields], methods: [...old.methods, ...addMethods] });
+    }
+  }
+  return { project, conflicts, existing };
+}
+
+// Words used with "new" in the test that look like a Page Object class but do not exist anywhere.
+const PAGE_LIKE = /(Page|Component|Section|Form|Dialog|Modal|Menu|Bar|Panel|Row|Table)$/;
+
+function unknownClasses(project: Project, testSource: string): string[] {
+  const code = blankComments(testSource);
+  const out = new Set<string>();
+  for (const m of code.matchAll(/\bnew\s+([A-Z]\w*)\s*\(/g)) {
+    if (!project.get(m[1]) && PAGE_LIKE.test(m[1])) {out.add(m[1]);}
+  }
+  for (const m of code.matchAll(/\b([A-Z]\w*)\s+\w+\s*=/g)) {
+    if (!project.get(m[1]) && PAGE_LIKE.test(m[1])) {out.add(m[1]);}
+  }
+  return [...out];
+}
+
+function isTestSource(src: string): boolean {
+  return /@(Test|ParameterizedTest|RepeatedTest)\b/.test(src);
+}
+
+// Existing "Class.method" names called on one line of the test, e.g. `draftPage.getDraftTitle(0)` -> DraftPage.getDraftTitle
+// (the class of `draftPage` comes from its declaration in the test, or `new X(...).m(` on the line itself).
+export function existingCalledOnLine(line: string, testSource: string, existing: Set<string>): string[] {
+  const code = blankComments(testSource);
+  const out: string[] = [];
+  for (const m of line.matchAll(/\bnew\s+(\w+)\s*\([^()]*\)\s*\.\s*(\w+)\s*\(/g)) {out.push(`${m[1]}.${m[2]}`);}
+  for (const m of line.matchAll(/\b([a-z]\w*)\s*\.\s*(\w+)\s*\(/g)) {
+    const decl = code.match(new RegExp(`\\b([A-Z]\\w*)\\s+${m[1]}\\s*[=;]`));
+    if (decl) {out.push(`${decl[1]}.${m[2]}`);}
+  }
+  return [...new Set(out)].filter((x) => existing.has(x));
+}
+
+// Check one model answer. `base` = the project on disk before this conversion.
+export function checkAnswer(base: Project, originalSource: string, files: AnswerFile[]): AnswerCheck {
+  const list = Array.isArray(files) ? files : [];
+  const tests = list.filter((f) => typeof f?.content === "string" && isTestSource(f.content));
+  if (!tests.length) {
+    return { problems: [{ kind: "no-test", message: "Your answer contains no test class. Send the refactored test too." }] };
+  }
+  const { project, conflicts, existing } = mergeAnswerIntoProject(base, list);
+  const test = tests[tests.length - 1];
+  const report = checkIntent(project, originalSource, test.content, test.path);
+  const problems: SuiteProblem[] = [];
+
+  for (const cls of unknownClasses(project, test.content)) {
+    problems.push({ kind: "unknown-class", message: `The test uses class ${cls}, but this class does not exist and is not in your answer. Write it (full Page Object file) or use an existing Page Object.` });
+  }
+  for (const i of report.issues) {
+    if (i.code === "unresolved-call") {
+      const call = i.message.match(/calls (\S+)\/(\d+)/);
+      const what = call ? `${call[1]} (with ${call[2]} parameter${call[2] === "1" ? "" : "s"})` : i.message;
+      problems.push({ kind: "missing-method", message: `The test calls ${what}, but this method does not exist and is not in your answer. Write this method in that Page Object and output the file.` });
+    }
+  }
+  for (const s of report.stepMap) {
+    if (s.status === "kept") {continue;}
+    if (s.status === "missing") {
+      if (s.kind === "action" && /^clear /.test(s.original.summary)) {continue;}
+      problems.push({ kind: "skipped-step", message: `${s.id} is not done by the new test: ${s.original.summary} (original line ${s.original.line}: ${s.original.text.trim()}). Add it.` });
+      continue;
+    }
+    // a changed step that comes from an EXISTING method = the method was reused, but it does other steps
+    // (for a check, the value is read inside a method but the assert is in the test, so "via" is empty:
+    //  then look at the methods called on the assert line)
+    const via = s.generated?.via?.length ? s.generated.via : s.generated ? existingCalledOnLine(s.generated.text, test.content, existing) : [];
+    const reused = via.filter((v) => existing.has(v));
+    if (reused.length && (s.status === "locatorChanged" || s.status === "valueChanged" || s.status === "observationChanged")) {
+      const m = reused[reused.length - 1];
+      problems.push({
+        kind: "wrong-reuse",
+        message: `${s.id} must be: ${s.original.summary}. You reused ${m}, but it does: ${s.generated!.summary}. This is another element/value. Do not use ${m} for this step: write a NEW method that does exactly the original step.`,
+      });
+    }
+  }
+  // A method conflict only matters when the new test uses that method (directly or through another method):
+  // otherwise the old version stays, nothing calls the dropped one, and asking the model about it is noise.
+  const used = new Set<string>();
+  for (const s of report.stepMap) {for (const v of s.generated?.via ?? []) {used.add(v);}}
+  for (const x of report.extra) {for (const v of x.via) {used.add(v);}}
+  const calledNames = new Set([...blankComments(test.content).matchAll(/\.\s*(\w+)\s*\(/g)].map((m) => m[1]));
+  problems.push(...conflicts.filter((c) => !c.member || used.has(c.member) || calledNames.has(c.member.split(".")[1])));
+  return { problems, report, testClass: report.generatedTest };
+}
+
+// How bad an answer is (to choose between the first answer and the corrected one). Lower is better.
+export function problemScore(c: AnswerCheck): number {
+  if (!c.report) {return 1_000;}
+  const violations = c.report.issues.filter((i) => i.severity === "violation").length;
+  return violations * 10 + c.problems.length;
+}
+
+// The one follow-up message sent to the model when its answer has suite problems.
+export function buildFollowUp(problems: SuiteProblem[], base: Project, existingMethodsOf: string[], wsRoot: string): string {
+  const lines = [
+    "Your answer was checked against the existing project. It has these problems:",
+    ...problems.map((p, i) => `${i + 1}. ${p.message}`),
+  ];
+  // Show again what the reused/related existing classes really do, so the model can choose correctly.
+  const shown: string[] = [];
+  for (const name of existingMethodsOf) {
+    const c = base.get(name);
+    if (!c) {continue;}
+    try {
+      const s = summarizePage(base, name, wsRoot);
+      if (s && s.methods.length) {shown.push(...formatPage(s));}
+    } catch {
+      // summaries are only a help
+    }
+  }
+  if (shown.length) {
+    lines.push("", "What the existing methods of these classes really do (unchanged list):", ...shown);
+  }
+  lines.push(
+    "",
+    "Send the COMPLETE corrected answer again, in the same JSON format: the refactored test and every Page Object file",
+    "you create or add methods to. Keep everything that was already right. Do not change existing methods: add new ones with new names.",
+    "In a Page Object file, you may leave out existing methods you do not change: they are kept.",
+  );
+  return lines.join("\n");
+}
+
+// Classes named in the problems (to show what their methods do in the follow-up).
+export function classesInProblems(problems: SuiteProblem[], base: Project): string[] {
+  const out = new Set<string>();
+  for (const p of problems) {
+    for (const m of p.message.matchAll(/\b([A-Z]\w*)\.\w+/g)) {
+      if (base.get(m[1])) {out.add(m[1]);}
+    }
+  }
+  return [...out];
+}
+
+// Name and package of the public (non-test) class in a Java file, or undefined (test class, no package, no class).
+export function pageClassOf(source: string): { name: string; pkg: string } | undefined {
+  const code = blankComments(source);
+  if (/@(Test|ParameterizedTest|RepeatedTest)\b/.test(code)) {return undefined;}
+  const pkg = code.match(/^\s*package\s+([\w.]+)\s*;/m)?.[1];
+  const name = code.match(/\bpublic\s+(?:abstract\s+|final\s+)*(?:class|interface|enum|record)\s+(\w+)/)?.[1];
+  return pkg && name ? { name, pkg } : undefined;
+}
+
+// Add "import <pkg>.<Class>;" for every Page Object class the test uses but does not import.
+// `pageClasses`: simple class name -> package. Returns the new source and the added imports.
+export function addMissingPageImports(testSource: string, pageClasses: Map<string, string>): { source: string; added: string[] } {
+  const code = blankComments(testSource);
+  const pkg = code.match(/^\s*package\s+([\w.]+)\s*;/m)?.[1] ?? "";
+  const imported = new Set<string>();
+  const wildcard = new Set<string>();
+  for (const m of code.matchAll(/^\s*import\s+(?!static)([\w.]+(?:\.\*)?)\s*;/gm)) {
+    const parts = m[1].split(".");
+    const last = parts.pop()!;
+    if (last === "*") {wildcard.add(parts.join("."));} else {imported.add(last);}
+  }
+  const ownClasses = new Set([...code.matchAll(/\b(?:class|interface|enum|record)\s+(\w+)/g)].map((m) => m[1]));
+  const added: string[] = [];
+  for (const [name, p] of pageClasses) {
+    if (!p || p === pkg || imported.has(name) || wildcard.has(p) || ownClasses.has(name)) {continue;}
+    if (!new RegExp(`\\b${name}\\b`).test(code.replace(/^\s*import[^;]*;/gm, ""))) {continue;}
+    added.push(`${p}.${name}`);
+  }
+  if (!added.length) {return { source: testSource, added };}
+  const eol = testSource.includes("\r\n") ? "\r\n" : "\n";
+  const text = added.map((a) => `import ${a};`).join(eol);
+  const lastImport = [...testSource.matchAll(/^[ \t]*import\s+[^;]+;[ \t]*$/gm)].pop();
+  let source: string;
+  if (lastImport) {
+    const at = lastImport.index! + lastImport[0].length;
+    source = testSource.slice(0, at) + eol + text + testSource.slice(at);
+  } else {
+    const pk = testSource.match(/^[ \t]*package\s+[^;]+;[ \t]*$/m);
+    const at = pk ? pk.index! + pk[0].length : 0;
+    source = pk ? testSource.slice(0, at) + eol + eol + text + testSource.slice(at) : text + eol + testSource;
+  }
+  return { source, added };
+}
+

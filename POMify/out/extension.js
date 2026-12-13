@@ -7,6 +7,8 @@ import { buildPOIndex, savePOIndex, loadPOIndex } from "./indexer.js";
 import { SYSTEM as SYSTEM_PROMPT, buildUserE2E } from "./prompts/prompts.js";
 import { showMaterializeReportUI } from "./reporting/materializeReport.js";
 import { getJavaClassName } from "./materializer/standardizer.js";
+import { buildPageContext } from "./suite/pageContext.js";
+import { checkAnswer, problemScore, buildFollowUp, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
 import { loadProject, extractIntent, buildIntentContract, checkIntent, formatIntentMarkdown, } from "./intent/index.js";
 const SECRET_KEY_OPENAI = "OPENAI_API_KEY"; // Need to generate key from OpenAI Api keys
 // Utility for debug
@@ -71,6 +73,12 @@ function getConfiguration() {
         standardThreshold: Number(cfg.get("gtopom.standardThreshold") ?? 0.72),
         intentContract: cfg.get("gtopom.intentContract") ?? true,
         intentCheck: cfg.get("gtopom.intentCheck") ?? true,
+        // Direction 2: send a short summary of the existing Page Objects (what each method does) instead of the JSON index
+        pageContext: cfg.get("gtopom.pageContext") ?? true,
+        // Direction 2: check the answer against the suite (missing methods, wrong reuse, skipped steps) + at most one follow-up call
+        suiteCheck: cfg.get("gtopom.suiteCheck") ?? true,
+        // Direction 2: add missing "import pages.X;" lines to the written tests (no model call)
+        addPageObjectImports: cfg.get("gtopom.addPageObjectImports") ?? true,
         // local models (Ollama) can need more than the openai SDK default of 10 minutes
         // 0 = no time limit
         requestTimeoutMinutes: Math.max(0, Number(cfg.get("gtopom.requestTimeoutMinutes") ?? 10)),
@@ -105,17 +113,13 @@ function extractJSON(text) {
 }
 // Largest timer value Node accepts (about 24 days): used for "no time limit".
 const NO_TIME_LIMIT_MS = 2_147_483_647;
-// Call the OpenAI Model
-async function callModel(client, OpenAI_model, systemPrompt, userPrompt) {
+async function callModel(client, OpenAI_model, messages) {
     // Streaming: the answer arrives piece by piece. Without it, a slow (local) model
     // sends nothing for minutes and Node's fetch gives up after 5 minutes.
     const stream = await client.responses.create({
         model: OpenAI_model,
         temperature: 0,
-        input: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-        ],
+        input: messages,
         stream: true,
     });
     let text = "";
@@ -197,13 +201,28 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
             trace(runId, "intent:contract:error", String(e));
         }
     }
-    const userPrompt = buildUserE2E(poIndexJson, sourceText, testBaseName, cfg.basePackagePO, cfg.basePackageTEST, intentContract);
+    // Direction 2: what already exists in the suite (Page Objects, their locators, what each method does).
+    let pageContext = "";
+    if (cfg.pageContext) {
+        try {
+            const project = await loadProject(wsRoot);
+            const pagesDirAbs = path.join(outAbsPO, ...cfg.basePackagePO.split("."));
+            const ctx = buildPageContext(project, wsRoot, pagesDirAbs, getJavaClassName(sourceText) ?? testBaseName);
+            pageContext = ctx.text;
+            trace(runId, "pageContext", { chars: pageContext.length, pages: ctx.pages.length });
+        }
+        catch (e) {
+            trace(runId, "pageContext:error", String(e));
+        }
+    }
+    const userPrompt = buildUserE2E(poIndexJson, sourceText, testBaseName, cfg.basePackagePO, cfg.basePackageTEST, intentContract, pageContext);
     trace(runId, "llm:prompt", { systemChars: systemPrompt.length, userChars: userPrompt.length });
     // A record of every run is saved in .gtopom/runs/ (model, settings, time, raw answer, result).
     const record = {
         test: testBaseName,
         model: cfg.OpenAI_model,
         intentContract: cfg.intentContract,
+        pageContext: cfg.pageContext,
         intentCheck: cfg.intentCheck,
         startedAt: runId,
         promptChars: systemPrompt.length + userPrompt.length,
@@ -211,10 +230,16 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
     const started = Date.now();
     let data;
     try {
-        const answer = await callModel(openai, cfg.OpenAI_model, systemPrompt, userPrompt);
+        const answer = await callModel(openai, cfg.OpenAI_model, [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+        ]);
         record.modelSeconds = Math.round((Date.now() - started) / 1000);
         record.rawAnswer = answer.raw;
         data = answer.data;
+        if (cfg.suiteCheck) {
+            data = await suiteCheckAndFollowUp(openai, cfg.OpenAI_model, systemPrompt, userPrompt, answer, wsRoot, sourceText, record, runId);
+        }
     }
     catch (e) {
         record.modelSeconds = Math.round((Date.now() - started) / 1000);
@@ -243,12 +268,116 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
     };
     const summary = await materializeGeneratedFiles(data, opts);
     trace(runId, "materialize:done", summary);
+    if (cfg.addPageObjectImports) {
+        record.addedImports = await addPageImportsToTests(summary, path.join(outAbsPO, ...cfg.basePackagePO.split(".")), inputFile, runId);
+    }
     const intent = cfg.intentCheck ? await runIntentCheck(wsRoot, sourceText, summary, runId) : [];
     record.totalSeconds = Math.round((Date.now() - started) / 1000);
     record.files = (summary.reports ?? []).map((r) => ({ file: path.relative(wsRoot, r.filePath), action: r.action }));
     record.verdicts = intent.map((r) => ({ test: r.generatedTest, verdict: r.verdict, issues: r.issues.length }));
     await saveRunRecord(wsRoot, record);
     return { summary, intent };
+}
+// Direction 2, fix 2: check the answer against the suite before writing files; if it has problems,
+// ask the model ONCE to correct them, and keep the better of the two answers.
+async function suiteCheckAndFollowUp(openai, model, systemPrompt, userPrompt, first, wsRoot, sourceText, record, runId) {
+    let base;
+    let c1;
+    try {
+        base = await loadProject(wsRoot);
+        c1 = checkAnswer(base, sourceText, first.data?.files);
+    }
+    catch (e) {
+        trace(runId, "suiteCheck:error", String(e));
+        return first.data;
+    }
+    const fmt = (ps) => ps.map((p) => `${p.kind}: ${p.message}`);
+    record.suiteCheck = { problemsBefore: fmt(c1.problems), used: "first" };
+    trace(runId, "suiteCheck", { problems: c1.problems.length });
+    if (!c1.problems.length) {
+        return first.data;
+    }
+    const followUp = buildFollowUp(c1.problems, base, classesInProblems(c1.problems, base), wsRoot);
+    const t = Date.now();
+    try {
+        const second = await callModel(openai, model, [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+            { role: "assistant", content: first.raw },
+            { role: "user", content: followUp },
+        ]);
+        record.suiteCheck.followUpSeconds = Math.round((Date.now() - t) / 1000);
+        record.suiteCheck.followUpRawAnswer = second.raw;
+        const c2 = checkAnswer(base, sourceText, second.data?.files);
+        record.suiteCheck.problemsAfter = fmt(c2.problems);
+        trace(runId, "suiteCheck:followUp", { before: problemScore(c1), after: problemScore(c2) });
+        if (problemScore(c2) < problemScore(c1)) {
+            record.suiteCheck.used = "followUp";
+            return second.data;
+        }
+    }
+    catch (e) {
+        record.suiteCheck.followUpSeconds = Math.round((Date.now() - t) / 1000);
+        record.suiteCheck.error = String(e?.message ?? e);
+        trace(runId, "suiteCheck:followUp:error", record.suiteCheck.error);
+    }
+    return first.data;
+}
+// Direction 2: add "import <pages>.<Class>;" for Page Objects that a written test uses but does not import.
+async function addPageImportsToTests(summary, pagesDirAbs, inputFile, runId) {
+    const added = [];
+    try {
+        const pageClasses = new Map();
+        const walk = async (dir) => {
+            let entries;
+            try {
+                entries = await fs.readdir(dir, { withFileTypes: true });
+            }
+            catch {
+                return;
+            }
+            for (const e of entries) {
+                const full = path.join(dir, e.name);
+                if (e.isDirectory()) {
+                    await walk(full);
+                }
+                else if (e.name.endsWith(".java")) {
+                    const pc = pageClassOf(await fs.readFile(full, "utf8"));
+                    if (pc) {
+                        pageClasses.set(pc.name, pc.pkg);
+                    }
+                }
+            }
+        };
+        await walk(pagesDirAbs);
+        for (const r of summary.reports ?? []) {
+            if (r.action === "skipped" || (inputFile && path.resolve(r.filePath) === path.resolve(inputFile))) {
+                continue;
+            }
+            let text;
+            try {
+                text = await fs.readFile(r.filePath, "utf8");
+            }
+            catch {
+                continue;
+            }
+            if (!/@(Test|ParameterizedTest|RepeatedTest)\b/.test(text)) {
+                continue;
+            }
+            const res = addMissingPageImports(text, pageClasses);
+            if (res.added.length) {
+                await fs.writeFile(r.filePath, res.source, "utf8");
+                added.push(...res.added.map((a) => `${path.basename(r.filePath)}: ${a}`));
+            }
+        }
+        if (added.length) {
+            trace(runId, "addPageImports", added);
+        }
+    }
+    catch (e) {
+        trace(runId, "addPageImports:error", String(e));
+    }
+    return added;
 }
 async function saveRunRecord(wsRoot, record) {
     try {
