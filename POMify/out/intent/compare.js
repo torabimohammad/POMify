@@ -269,7 +269,21 @@ export function compareTraces(original, generated) {
                 : `${direct.length} of ${ownSteps.length} steps still call Selenium directly in the test (lines ${[...new Set(direct.map((d) => d.where.line))].join(", ")}).`,
         });
     }
+    // Waits (Thread.sleep) of the original test must stay: the app needs them (experiment 06). An explicit
+    // WebDriverWait in the new code counts as a wait too. Only the number is compared, not the place.
+    const oWaits = (original.waits ?? []).filter((w) => w.where.cls === original.testClass && w.kind === "sleep");
+    const gWaits = (generated.waits ?? []).filter((w) => w.where.cls === generated.testClass);
+    if (gWaits.length < oWaits.length) {
+        const at = oWaits.map((w) => `line ${w.where.line}${w.ms !== undefined ? ` (${w.ms} ms)` : ""}`).join(", ");
+        issues.push({
+            severity: "warning",
+            code: "lost-wait",
+            message: `The original test waits ${oWaits.length} time${oWaits.length === 1 ? "" : "s"} (Thread.sleep at ${at}), the refactored test only ${gWaits.length}. Keep every wait at the same place.`,
+        });
+    }
     const counts = {
+        originalWaits: oWaits.length,
+        generatedWaits: gWaits.length,
         directSteps: direct.length,
         originalSteps: oEv.filter((e) => e.type === "action").length,
         originalChecks: oEv.filter((e) => e.type === "check").length,

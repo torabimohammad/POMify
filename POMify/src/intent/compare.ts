@@ -37,7 +37,7 @@ export interface IntentReport {
   verdict: Verdict;
   originalTest: string;
   generatedTest: string;
-  counts: { directSteps: number; originalSteps: number; originalChecks: number; kept: number; changed: number; missing: number; extra: number };
+  counts: { directSteps: number; originalSteps: number; originalChecks: number; kept: number; changed: number; missing: number; extra: number; originalWaits?: number; generatedWaits?: number };
   stepMap: StepMapEntry[];
   extra: Array<{ line: number; cls: string; text: string; summary: string; via: string[] }>;
   issues: Issue[];
@@ -289,7 +289,22 @@ export function compareTraces(original: TestTrace, generated: TestTrace): Intent
     });
   }
 
+  // Waits (Thread.sleep) of the original test must stay: the app needs them (experiment 06). An explicit
+  // WebDriverWait in the new code counts as a wait too. Only the number is compared, not the place.
+  const oWaits = (original.waits ?? []).filter((w) => w.where.cls === original.testClass && w.kind === "sleep");
+  const gWaits = (generated.waits ?? []).filter((w) => w.where.cls === generated.testClass);
+  if (gWaits.length < oWaits.length) {
+    const at = oWaits.map((w) => `line ${w.where.line}${w.ms !== undefined ? ` (${w.ms} ms)` : ""}`).join(", ");
+    issues.push({
+      severity: "warning",
+      code: "lost-wait",
+      message: `The original test waits ${oWaits.length} time${oWaits.length === 1 ? "" : "s"} (Thread.sleep at ${at}), the refactored test only ${gWaits.length}. Keep every wait at the same place.`,
+    });
+  }
+
   const counts = {
+    originalWaits: oWaits.length,
+    generatedWaits: gWaits.length,
     directSteps: direct.length,
     originalSteps: oEv.filter((e) => e.type === "action").length,
     originalChecks: oEv.filter((e) => e.type === "check").length,

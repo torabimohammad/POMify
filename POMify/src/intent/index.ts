@@ -81,11 +81,23 @@ export function buildIntentContract(trace: TestTrace | undefined): string {
   let s = 0;
   let c = 0;
   lines.push("Steps and checks of the test, in order:");
+  const waits = (trace.waits ?? []).filter((w) => w.where.cls === trace.testClass && w.kind === "sleep");
+  let wi = 0;
+  const pushWaitsBefore = (line: number, after: string) => {
+    while (wi < waits.length && waits[wi].where.line < line) {
+      const w = waits[wi++];
+      lines.push(`  W${wi}. wait ${w.ms !== undefined ? `${w.ms} ms` : "(Thread.sleep)"}${after ? ` after ${after}` : ""}   (line ${w.where.line})`);
+    }
+  };
+  let lastId = "";
   for (const e of own) {
     if (e.type === "unresolved") {continue;}
+    pushWaitsBefore(e.where.line, lastId);
     const id = e.type === "action" ? `S${++s}` : `C${++c}`;
     lines.push(`  ${id}. ${describe(e)}   (line ${e.where.line})`);
+    lastId = id;
   }
+  pushWaitsBefore(Number.MAX_SAFE_INTEGER, lastId);
   const values = new Set<string>();
   for (const e of own) {
     if (e.type === "action" && e.value) {values.add(valText(e.value));}
@@ -102,6 +114,11 @@ export function buildIntentContract(trace: TestTrace | undefined): string {
     "  - Keep the direction of every check. A Page Object method used in a check returns what the page shows",
     "    (the text, or true when the thing IS there, e.g. containsText). Never return a negated value ('!' or names",
     "    like isDeleted/isNotShown): the test keeps assertTrue/assertFalse exactly as in the original.",
+    ...(waits.length
+      ? ["  - Keep every wait (W...): Thread.sleep with the same time, right after the same step. Put it in the test,",
+         "    or at the end of the Page Object method that does that step. The app needs these waits; do not remove them",
+         "    (the test method may need 'throws InterruptedException')."]
+      : []),
     "  - Keep fixed positions (row/column numbers in locators). Do not replace them with a search over all rows.",
     "  - Keep the browser setup of the base class: do not override setUp/tearDown and do not create a new WebDriver;",
     "    use the inherited driver.",

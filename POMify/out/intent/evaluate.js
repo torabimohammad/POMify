@@ -131,6 +131,7 @@ export class Evaluator {
     project;
     junit4;
     events = [];
+    waits = [];
     where = { cls: "", method: "", line: 0, text: "" };
     conditional = false;
     depth = 0;
@@ -261,6 +262,17 @@ export class Evaluator {
         else if (st.t === "expr") {
             this.eval(st.expr, frame);
         }
+    }
+    addWait(kind, frame, arg) {
+        let ms;
+        if (arg) {
+            const v = this.eval(arg, frame);
+            const n = v.k === "lit" ? Number(String(v.v).replace(/[lL]$/, "")) : NaN;
+            if (Number.isFinite(n)) {
+                ms = n;
+            }
+        }
+        this.waits.push({ kind, ms, where: { ...this.where }, via: [...frame.via] });
     }
     emit(e, frame) {
         this.events.push({ ...e, where: { ...this.where }, via: [...frame.via], conditional: this.conditional });
@@ -451,6 +463,7 @@ export class Evaluator {
         }
         if (!e.target) {
             if (name === "sleep") {
+                this.addWait("sleep", frame, e.args[0]);
                 return { k: "unknown", text: "sleep" };
             }
             // method of the current class (or its superclasses)
@@ -470,6 +483,9 @@ export class Evaluator {
                 return { k: "by", loc: normLocator(kind, valText(a)) };
             }
             if (tid === "Thread" || tid === "TimeUnit") {
+                if (name === "sleep") {
+                    this.addWait("sleep", frame, e.args[0]);
+                }
                 return { k: "unknown", text: "sleep" };
             }
             if (tid === "ExpectedConditions") {
@@ -672,6 +688,7 @@ export class Evaluator {
                 return { k: "unknown", text: name };
             case "wait":
                 if (name === "until") {
+                    this.addWait("explicit", frame);
                     if (a0?.k === "cond") {
                         return a0.many ? { k: "els", loc: a0.loc } : { k: "el", loc: a0.loc };
                     }
@@ -826,6 +843,7 @@ export function traceTestClass(project, testClassName, source) {
         testClass: testClassName,
         testMethods: tests.map((t) => t.name),
         events: ev.events,
+        waits: ev.waits,
         inheritsFrom: chain.slice(1).map((c) => c.name),
     };
 }

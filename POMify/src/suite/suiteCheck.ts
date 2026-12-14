@@ -17,7 +17,7 @@ import { Project } from "../intent/evaluate.js";
 import { checkIntent, type IntentReport } from "../intent/index.js";
 import { formatPage, summarizePage } from "./pageContext.js";
 
-export type SuiteProblemKind = "missing-method" | "unknown-class" | "wrong-reuse" | "skipped-step" | "conflict" | "no-test";
+export type SuiteProblemKind = "missing-method" | "unknown-class" | "wrong-reuse" | "skipped-step" | "conflict" | "no-test" | "not-refactored" | "lost-wait";
 
 export interface SuiteProblem {
   kind: SuiteProblemKind;
@@ -154,6 +154,14 @@ export function checkAnswer(base: Project, originalSource: string, files: Answer
       const what = call ? `${call[1]} (with ${call[2]} parameter${call[2] === "1" ? "" : "s"})` : i.message;
       problems.push({ kind: "missing-method", message: `The test calls ${what}, but this method does not exist and is not in your answer. Write this method in that Page Object and output the file.` });
     }
+    // waits of the original test that are gone (experiment 06: dropped waits made "preserved" tests fail on the app)
+    if (i.code === "lost-wait") {
+      problems.push({ kind: "lost-wait", message: `${i.message} Add Thread.sleep with the same time right after the same step (in the test, or at the end of the Page Object method that does that step).` });
+    }
+    // steps left as direct Selenium calls in the test (experiment 05: AddSiteSocialTest kept 5 such steps)
+    if (i.code === "not-refactored" || i.code === "selenium-in-test") {
+      problems.push({ kind: "not-refactored", message: `${i.message} Move these steps into Page Object methods (existing ones that do exactly the same step, or new ones) and call them from the test. The test must not use driver.findElement or By.` });
+    }
   }
   for (const s of report.stepMap) {
     if (s.status === "kept") {continue;}
@@ -182,6 +190,9 @@ export function checkAnswer(base: Project, originalSource: string, files: Answer
   for (const x of report.extra) {for (const v of x.via) {used.add(v);}}
   const calledNames = new Set([...blankComments(test.content).matchAll(/\.\s*(\w+)\s*\(/g)].map((m) => m[1]));
   problems.push(...conflicts.filter((c) => !c.member || used.has(c.member) || calledNames.has(c.member.split(".")[1])));
+  // lost waits last: the meaning problems are more important for the model
+  const rank = (p: SuiteProblem) => (p.kind === "lost-wait" ? 1 : 0);
+  problems.sort((a, b) => rank(a) - rank(b));
   return { problems, report, testClass: report.generatedTest };
 }
 

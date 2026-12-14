@@ -10,6 +10,7 @@ import { getJavaClassName } from "./materializer/standardizer.js";
 import type { PO_Index } from "./indexer.js";
 import { buildPageContext } from "./suite/pageContext.js";
 import { checkAnswer, problemScore, buildFollowUp, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
+import { fixMechanicalJava, declaredClasses } from "./suite/javaFixes.js";
 import type { MaterializeOptions, MaterializeSummary } from "./materializer/types.js";
 import {
 	loadProject,
@@ -42,6 +43,7 @@ type GenConfiguration = {
 	pageContext: boolean;
 	suiteCheck: boolean;
 	addPageObjectImports: boolean;
+	fixMechanicalJava: boolean;
 	intentCheck: boolean;
 	requestTimeoutMinutes: number;
 	requestRetries: number;
@@ -109,6 +111,7 @@ function getConfiguration(): GenConfiguration {
 		suiteCheck: cfg.get<boolean>("gtopom.suiteCheck") ?? true,
 		// Direction 2: add missing "import pages.X;" lines to the written tests (no model call)
 		addPageObjectImports: cfg.get<boolean>("gtopom.addPageObjectImports") ?? true,
+		fixMechanicalJava: cfg.get<boolean>("gtopom.fixMechanicalJava") ?? true,
 		// local models (Ollama) can need more than the openai SDK default of 10 minutes
 		// 0 = no time limit
 		requestTimeoutMinutes: Math.max(0, Number(cfg.get<number>("gtopom.requestTimeoutMinutes") ?? 10)),
@@ -171,7 +174,14 @@ async function callModel(
 		}
 	}
 	const raw = finalText || text;
-	return { data: extractJSON(raw), raw };
+	try {
+		return { data: extractJSON(raw), raw };
+	} catch (e: any) {
+		// keep the broken answer, so the run record can show it
+		const err: any = e instanceof Error ? e : new Error(String(e));
+		err.raw = raw;
+		throw err;
+	}
 }
 
 // Generate files
@@ -291,6 +301,7 @@ async function generate(
 	} catch (e: any) {
 		record.modelSeconds = Math.round((Date.now() - started) / 1000);
 		record.error = String(e?.message ?? e);
+		if (typeof e?.raw === "string" && !record.rawAnswer) {record.rawAnswer = e.raw;}
 		await saveRunRecord(wsRoot, record);
 		throw e;
 	}
@@ -323,6 +334,9 @@ async function generate(
 	if (cfg.addPageObjectImports) {
 		record.addedImports = await addPageImportsToTests(summary, path.join(outAbsPO, ...cfg.basePackagePO.split(".")), inputFile, runId);
 	}
+	if (cfg.fixMechanicalJava) {
+		record.mechanicalFixes = await fixMechanicalInWrittenFiles(summary, [outAbsPO, outAbsTEST], inputFile, runId);
+	}
 
 	const intent = cfg.intentCheck ? await runIntentCheck(wsRoot, sourceText, summary, runId) : [];
 	record.totalSeconds = Math.round((Date.now() - started) / 1000);
@@ -354,6 +368,7 @@ type RunRecord = {
 		error?: string;
 	};
 	addedImports?: string[];
+	mechanicalFixes?: string[];
 	verdicts?: { test: string; verdict: string; issues: number }[];
 };
 
@@ -405,6 +420,7 @@ async function suiteCheckAndFollowUp(
 	} catch (e: any) {
 		record.suiteCheck.followUpSeconds = Math.round((Date.now() - t) / 1000);
 		record.suiteCheck.error = String(e?.message ?? e);
+		if (typeof e?.raw === "string") {record.suiteCheck.followUpRawAnswer = e.raw;}
 		trace(runId, "suiteCheck:followUp:error", record.suiteCheck.error);
 	}
 	return first.data;
@@ -452,6 +468,57 @@ async function addPageImportsToTests(summary: MaterializeSummary, pagesDirAbs: s
 		trace(runId, "addPageImports:error", String(e));
 	}
 	return added;
+}
+
+// Direction 2: fix mechanical Java mistakes (missing library imports, old wait code, wrong package of a project
+// class) in every file this conversion wrote. Never the original test.
+async function fixMechanicalInWrittenFiles(summary: MaterializeSummary, rootsAbs: string[], inputFile: string | undefined, runId: string): Promise<string[]> {
+	const out: string[] = [];
+	try {
+		const classes = new Map<string, Set<string>>();
+		const seen = new Set<string>();
+		const walk = async (dir: string) => {
+			const abs = path.resolve(dir);
+			if (seen.has(abs)) {return;}
+			seen.add(abs);
+			let entries;
+			try {
+				entries = await fs.readdir(abs, { withFileTypes: true });
+			} catch {
+				return;
+			}
+			for (const e of entries) {
+				const full = path.join(abs, e.name);
+				if (e.isDirectory()) {await walk(full);}
+				else if (e.name.endsWith(".java")) {
+					const d = declaredClasses(await fs.readFile(full, "utf8"));
+					for (const n of d.names) {
+						if (!classes.has(n)) {classes.set(n, new Set());}
+						classes.get(n)!.add(d.pkg);
+					}
+				}
+			}
+		};
+		for (const r of rootsAbs) {await walk(r);}
+		for (const r of summary.reports ?? []) {
+			if (r.action === "skipped" || (inputFile && path.resolve(r.filePath) === path.resolve(inputFile))) {continue;}
+			let text: string;
+			try {
+				text = await fs.readFile(r.filePath, "utf8");
+			} catch {
+				continue;
+			}
+			const res = fixMechanicalJava(text, classes);
+			if (res.fixes.length) {
+				await fs.writeFile(r.filePath, res.source, "utf8");
+				out.push(...res.fixes.map((f) => `${path.basename(r.filePath)}: ${f}`));
+			}
+		}
+		if (out.length) {trace(runId, "fixMechanicalJava", out);}
+	} catch (e) {
+		trace(runId, "fixMechanicalJava:error", String(e));
+	}
+	return out;
 }
 
 async function saveRunRecord(wsRoot: string, record: RunRecord): Promise<void> {

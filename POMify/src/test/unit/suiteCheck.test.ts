@@ -66,6 +66,8 @@ suite("suite: check of a model answer", () => {
     const c = checkAnswer(baseProject(), ORIGINAL, [
       testFile(`    contentPage.clickContentLink();
     contentPage.deletePost();
+    Thread.sleep(500);
+    Thread.sleep(500);
     assertFalse(contentPage.getPagesText().contains("Follow Bludit"));`),
       contentPageFile(GET_PAGES_TEXT),
     ]);

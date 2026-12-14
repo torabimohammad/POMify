@@ -56,10 +56,21 @@ export type IntentEvent =
 // An event before "where", "via" and "conditional" are added.
 type NewEvent = IntentEvent extends infer E ? (E extends IntentEvent ? Omit<E, "where" | "via" | "conditional"> : never) : never;
 
+// A wait in the test: Thread.sleep (kind "sleep", ms when it is a number) or an explicit WebDriverWait...until.
+// Not a step of the test's meaning, but the app needs it (run on Bludit, experiment 06: the model dropped all
+// 23 sleeps, and 3 of 4 "preserved" tests that failed passed again with the sleeps put back).
+export interface Wait {
+  kind: "sleep" | "explicit";
+  ms?: number;
+  where: Where;
+  via: string[];
+}
+
 export interface TestTrace {
   testClass: string;
   testMethods: string[];
   events: IntentEvent[];
+  waits: Wait[];
   inheritsFrom: string[]; // superclass chain
 }
 
@@ -190,6 +201,7 @@ const MAX_DEPTH = 12;
 
 export class Evaluator {
   events: IntentEvent[] = [];
+  waits: Wait[] = [];
   private where: Where = { cls: "", method: "", line: 0, text: "" };
   private conditional = false;
   private depth = 0;
@@ -298,6 +310,16 @@ export class Evaluator {
     } else if (st.t === "expr") {
       this.eval(st.expr, frame);
     }
+  }
+
+  private addWait(kind: Wait["kind"], frame: Frame, arg?: Expr) {
+    let ms: number | undefined;
+    if (arg) {
+      const v = this.eval(arg, frame);
+      const n = v.k === "lit" ? Number(String(v.v).replace(/[lL]$/, "")) : NaN;
+      if (Number.isFinite(n)) {ms = n;}
+    }
+    this.waits.push({ kind, ms, where: { ...this.where }, via: [...frame.via] });
   }
 
   private emit(e: NewEvent, frame: Frame) {
@@ -457,7 +479,10 @@ export class Evaluator {
       return { k: "unknown", text: "assert" };
     }
     if (!e.target) {
-      if (name === "sleep") {return { k: "unknown", text: "sleep" };}
+      if (name === "sleep") {
+        this.addWait("sleep", frame, e.args[0]);
+        return { k: "unknown", text: "sleep" };
+      }
       // method of the current class (or its superclasses)
       const cls = frame.self?.k === "obj" ? frame.self.cls : frame.clsName;
       const found = this.project.findMethod(cls, name, e.args.length);
@@ -472,7 +497,10 @@ export class Evaluator {
         const a = e.args[0] ? this.eval(e.args[0], frame) : undefined;
         return { k: "by", loc: normLocator(kind, valText(a)) };
       }
-      if (tid === "Thread" || tid === "TimeUnit") {return { k: "unknown", text: "sleep" };}
+      if (tid === "Thread" || tid === "TimeUnit") {
+        if (name === "sleep") {this.addWait("sleep", frame, e.args[0]);}
+        return { k: "unknown", text: "sleep" };
+      }
       if (tid === "ExpectedConditions") {
         const args = e.args.map((a) => this.eval(a, frame));
         const a0 = args[0];
@@ -628,6 +656,7 @@ export class Evaluator {
         return { k: "unknown", text: name };
       case "wait":
         if (name === "until") {
+          this.addWait("explicit", frame);
           if (a0?.k === "cond") {return a0.many ? { k: "els", loc: a0.loc } : { k: "el", loc: a0.loc };}
           if (a0?.k === "cmp") {return a0;}
           if (a0?.k === "lambda") {return this.applyLambda(a0, [{ k: "driver" }], frame);}
@@ -743,6 +772,7 @@ export function traceTestClass(project: Project, testClassName: string, source: 
     testClass: testClassName,
     testMethods: tests.map((t) => t.name),
     events: ev.events,
+    waits: ev.waits,
     inheritsFrom: chain.slice(1).map((c) => c.name),
   };
 }
