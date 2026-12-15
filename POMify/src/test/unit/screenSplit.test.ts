@@ -205,6 +205,34 @@ suite("screen split: one Page Object per screen, without the model", () => {
     assert.deepStrictEqual(verifySplit(project([old, add, t, base]), res, [t]), []);
   });
 
+  test("two methods with the same locator move to an existing class: one field, and the imports come along", () => {
+    const from = withMethods(page("UsersPage", "  private final By nameField = By.id(\"newName\");\n  private final By row = By.id(\"userRow\");"), [
+      "  public void clearName() {",
+      "    driver.findElement(nameField).clear();",
+      "  }",
+      "",
+      "  public void pickName(String n) {",
+      "    new Select(driver.findElement(nameField)).selectByVisibleText(n);",
+      "  }",
+      "",
+      "  public void openUser() {",
+      "    driver.findElement(row).click();",
+      "  }",
+    ].join("\n"));
+    from.source = from.source.replace("import org.openqa.selenium.WebDriver;", "import org.openqa.selenium.WebDriver;\nimport org.openqa.selenium.support.ui.Select;");
+    const add = withMethods(page("AddUserPage", "  private final By mail = By.id(\"newMail\");"), [
+      "  public void enterMail(String m) {",
+      "    driver.findElement(mail).sendKeys(m);",
+      "  }",
+    ].join("\n"));
+    const res = splitByScreens([from, add], [], screens);
+    const text = res.files.find((f) => f.file === add.file)!.source;
+    assert.ok(/clearName/.test(text) && /pickName/.test(text));
+    assert.strictEqual(text.match(/By nameField =/g)!.length, 1);
+    assert.strictEqual(text.match(/import org\.openqa\.selenium\.support\.ui\.Select;/g)!.length, 1);
+    assert.strictEqual(text.match(/import org\.openqa\.selenium\.By;/g)!.length, 1);
+  });
+
   test("verifySplit reports a test whose steps would change", () => {
     const t = test1(body);
     const res = splitByScreens([usersPage], [t, base], screens);

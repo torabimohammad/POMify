@@ -278,8 +278,10 @@ export function splitByScreens(pagesIn: SrcFile[], others: SrcFile[], screens: S
 
   // ---- apply to the Page Objects ----
   const newText = new Map<string, string>(pages.map((p) => [p.name, p.raw]));
-  const created = new Map<string, { from: PageInfo; fields: string[]; methods: string[]; locs: Map<string, string> }>();
+  const created = new Map<string, { from: PageInfo; fields: string[]; methods: string[] }>();
   const addedTo = new Map<string, { fields: string[]; methods: string[] }>();
+  const addedLocs = new Map<string, Map<string, string>>(); // target -> locator -> field added by this split
+  const sources = new Map<string, Set<PageInfo>>(); // target -> classes that send methods to it (for the imports)
   const movedSig = new Map<string, Map<string, string>>(); // from class -> name/argc -> target
   const done = new Set<string>(); // to + sig, so a method merged from 2 classes is added once
   for (const c of cands) {
@@ -290,7 +292,10 @@ export function splitByScreens(pagesIn: SrcFile[], others: SrcFile[], screens: S
     result.moves.push({ method: sig, from: c.page.name, to: c.to, screen: c.key, merged: already });
     if (already) {continue;}
     done.add(`${c.to}.${sig}`);
-    const r = renameFields(c, t, created.get(c.to)?.locs);
+    const locs = addedLocs.get(c.to) ?? addedLocs.set(c.to, new Map()).get(c.to)!;
+    (sources.get(c.to) ?? sources.set(c.to, new Set()).get(c.to)!).add(c.page);
+    const r = renameFields(c, t, locs);
+    for (const [l, name] of r.fieldLocs) {locs.set(l, name);}
     let text = r.text;
     // fluent methods: "public ContentPage doX() { ...; return this; }"
     if (/\breturn\s+this\s*;/.test(text)) {text = text.replace(new RegExp(`^(\\s*(?:@[\\w.]+\\s*)*(?:public|protected|private)?\\s*)${c.page.name}\\b`), `$1${c.to}`);}
@@ -299,9 +304,8 @@ export function splitByScreens(pagesIn: SrcFile[], others: SrcFile[], screens: S
       a.fields.push(...r.newFields);
       a.methods.push(text);
     } else {
-      const n = created.get(c.to) ?? created.set(c.to, { from: c.page, fields: [], methods: [], locs: new Map() }).get(c.to)!;
+      const n = created.get(c.to) ?? created.set(c.to, { from: c.page, fields: [], methods: [] }).get(c.to)!;
       n.fields.push(...r.newFields);
-      for (const [l, f] of r.fieldLocs) {n.locs.set(l, f);}
       n.methods.push(text);
     }
   }
@@ -323,13 +327,13 @@ export function splitByScreens(pagesIn: SrcFile[], others: SrcFile[], screens: S
     let text = newText.get(to)!;
     const t = byName.get(to)!;
     if (a.fields.length) {text = insertFields(text, t, a.fields.join(""));}
-    text = insertMethods(text, a.methods);
+    text = addImports(insertMethods(text, a.methods), sources.get(to)!);
     newText.set(to, text);
   }
   // new classes
   for (const [name, n] of created) {
     const file = path.join(path.dirname(n.from.file), `${name}.java`);
-    const text = newClass(n.from, name, n.fields.join(""), n.methods);
+    const text = addImports(newClass(n.from, name, n.fields.join(""), n.methods), sources.get(name)!);
     result.files.push({ file, source: text });
     result.created.push(name);
   }
@@ -459,6 +463,28 @@ function insertMethods(text: string, methods: string[]): string {
   let before = text.slice(0, close).replace(/\s*$/, "");
   for (const m of methods) {before += eol + eol + m;}
   return before + eol + text.slice(close);
+}
+
+// The moved methods need the imports of the class they come from (e.g. Select).
+function addImports(text: string, from: Iterable<PageInfo>): string {
+  const re = /^[ \t]*import\s+[^;]+;/gm;
+  const key = (l: string) => l.trim().replace(/\s+/g, " ");
+  const have = new Set([...text.matchAll(re)].map((m) => key(m[0])));
+  const add: string[] = [];
+  for (const p of from) {
+    for (const m of p.raw.matchAll(re)) {
+      const k = key(m[0]);
+      if (!have.has(k)) {
+        have.add(k);
+        add.push(k);
+      }
+    }
+  }
+  if (!add.length) {return text;}
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const last = [...text.matchAll(re)].pop() ?? /^[ \t]*package\s+[^;]+;/m.exec(text);
+  const at = last ? last.index! + last[0].length : 0;
+  return text.slice(0, at) + (at ? eol : "") + add.join(eol) + (at ? "" : eol) + text.slice(at);
 }
 
 function newClass(from: PageInfo, name: string, fields: string, methods: string[]): string {
