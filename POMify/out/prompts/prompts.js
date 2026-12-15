@@ -53,7 +53,8 @@ export const SYSTEM = `
     `.trim();
 import { analyzeUiPhases } from "../analyzer/e2ePhases.js";
 import { PAGE_CONTEXT_RULES } from "../suite/pageContext.js";
-export function buildUserE2E(poIndexJson, e2eText, baseName, basePackagePO, basePackageTEST, intentContract = "", pageContext = "" // Direction 2: short summary of the existing Page Objects (replaces the JSON index)
+export function buildUserE2E(poIndexJson, e2eText, baseName, basePackagePO, basePackageTEST, intentContract = "", pageContext = "", // Direction 2: short summary of the existing Page Objects (replaces the JSON index)
+suiteMap = "" // Direction 2: map of the whole suite (shared elements, screens) from all original tests
 ) {
     // 1) Heuristic analysis of the UI phases of the test
     const phases = analyzeUiPhases(e2eText);
@@ -84,7 +85,9 @@ ${PAGE_CONTEXT_RULES}
 \`\`\`json
 ${poIndexJson}
 \`\`\`
-`}
+`}${suiteMap ? `
+${suiteMap}
+` : ""}
 ANALYZED_UI_PHASES (heuristic segmentation of the UI flow in the E2E test):
 ${phasesDescription}
 

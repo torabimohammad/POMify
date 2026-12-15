@@ -9,7 +9,8 @@ import { showMaterializeReportUI } from "./reporting/materializeReport.js";
 import { getJavaClassName } from "./materializer/standardizer.js";
 import type { PO_Index } from "./indexer.js";
 import { buildPageContext } from "./suite/pageContext.js";
-import { checkAnswer, problemScore, buildFollowUp, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
+import { suiteMapText } from "./suite/suiteMap.js";
+import { checkAnswer, type CheckOptions, problemScore, buildFollowUp, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
 import { fixMechanicalJava, declaredClasses } from "./suite/javaFixes.js";
 import type { MaterializeOptions, MaterializeSummary } from "./materializer/types.js";
 import {
@@ -41,6 +42,7 @@ type GenConfiguration = {
 	standardThreshold: number;
 	intentContract: boolean;
 	pageContext: boolean;
+	sharedComponents: boolean;
 	suiteCheck: boolean;
 	addPageObjectImports: boolean;
 	fixMechanicalJava: boolean;
@@ -107,6 +109,8 @@ function getConfiguration(): GenConfiguration {
 		intentCheck: cfg.get<boolean>("gtopom.intentCheck") ?? true,
 		// Direction 2: send a short summary of the existing Page Objects (what each method does) instead of the JSON index
 		pageContext: cfg.get<boolean>("gtopom.pageContext") ?? true,
+		// Direction 2: map of the whole suite from the original tests (shared elements, screens) + "copied element" check
+		sharedComponents: cfg.get<boolean>("gtopom.sharedComponents") ?? true,
 		// Direction 2: check the answer against the suite (missing methods, wrong reuse, skipped steps) + at most one follow-up call
 		suiteCheck: cfg.get<boolean>("gtopom.suiteCheck") ?? true,
 		// Direction 2: add missing "import pages.X;" lines to the written tests (no model call)
@@ -273,7 +277,21 @@ async function generate(
 		}
 	}
 
-	const userPrompt = buildUserE2E(poIndexJson, sourceText, testBaseName, cfg.basePackagePO, cfg.basePackageTEST, intentContract, pageContext);
+	// Direction 2: one map of the whole suite (from all original tests): shared elements and screens.
+	let suiteMap = "";
+	if (cfg.sharedComponents) {
+		try {
+			const project = await loadProject(wsRoot);
+			const pagesDirAbs = path.join(outAbsPO, ...cfg.basePackagePO.split("."));
+			const m = suiteMapText(project, pagesDirAbs);
+			suiteMap = m.text;
+			trace(runId, "suiteMap", { chars: suiteMap.length, tests: m.map.tests.length, shared: m.map.shared.length, screens: m.map.screens.length });
+		} catch (e) {
+			trace(runId, "suiteMap:error", String(e));
+		}
+	}
+
+	const userPrompt = buildUserE2E(poIndexJson, sourceText, testBaseName, cfg.basePackagePO, cfg.basePackageTEST, intentContract, pageContext, suiteMap);
 	trace(runId, "llm:prompt", { systemChars: systemPrompt.length, userChars: userPrompt.length });
 	// A record of every run is saved in .gtopom/runs/ (model, settings, time, raw answer, result).
 	const record: RunRecord = {
@@ -281,6 +299,7 @@ async function generate(
 		model: cfg.OpenAI_model,
 		intentContract: cfg.intentContract,
 		pageContext: cfg.pageContext,
+		sharedComponents: cfg.sharedComponents,
 		intentCheck: cfg.intentCheck,
 		startedAt: runId,
 		promptChars: systemPrompt.length + userPrompt.length,
@@ -296,7 +315,7 @@ async function generate(
 		record.rawAnswer = answer.raw;
 		data = answer.data;
 		if (cfg.suiteCheck) {
-			data = await suiteCheckAndFollowUp(openai, cfg.OpenAI_model, systemPrompt, userPrompt, answer, wsRoot, sourceText, record, runId);
+			data = await suiteCheckAndFollowUp(openai, cfg.OpenAI_model, systemPrompt, userPrompt, answer, wsRoot, sourceText, record, runId, { copies: cfg.sharedComponents });
 		}
 	} catch (e: any) {
 		record.modelSeconds = Math.round((Date.now() - started) / 1000);
@@ -351,6 +370,7 @@ type RunRecord = {
 	model: string;
 	intentContract: boolean;
 	pageContext?: boolean;
+	sharedComponents?: boolean;
 	intentCheck: boolean;
 	startedAt: string;
 	promptChars: number;
@@ -383,13 +403,14 @@ async function suiteCheckAndFollowUp(
 	wsRoot: string,
 	sourceText: string,
 	record: RunRecord,
-	runId: string
+	runId: string,
+	opts: CheckOptions = {}
 ): Promise<any> {
 	let base;
 	let c1;
 	try {
 		base = await loadProject(wsRoot);
-		c1 = checkAnswer(base, sourceText, first.data?.files);
+		c1 = checkAnswer(base, sourceText, first.data?.files, opts);
 	} catch (e) {
 		trace(runId, "suiteCheck:error", String(e));
 		return first.data;
@@ -410,7 +431,7 @@ async function suiteCheckAndFollowUp(
 		]);
 		record.suiteCheck.followUpSeconds = Math.round((Date.now() - t) / 1000);
 		record.suiteCheck.followUpRawAnswer = second.raw;
-		const c2 = checkAnswer(base, sourceText, second.data?.files);
+		const c2 = checkAnswer(base, sourceText, second.data?.files, opts);
 		record.suiteCheck.problemsAfter = fmt(c2.problems);
 		trace(runId, "suiteCheck:followUp", { before: problemScore(c1), after: problemScore(c2) });
 		if (problemScore(c2) < problemScore(c1)) {

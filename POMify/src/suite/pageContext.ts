@@ -25,6 +25,7 @@ export interface PageSummary {
   className: string;
   packageName: string;
   file: string; // path relative to the workspace, with "/"
+  superName?: string; // "extends X" (its methods can be called too)
   locators: { name: string; loc: string }[];
   methods: MethodSummary[];
 }
@@ -106,6 +107,7 @@ export function summarizePage(project: Project, className: string, wsRoot: strin
     className,
     packageName: pkg,
     file: path.relative(wsRoot, cls.file).replace(/\\/g, "/"),
+    superName: cls.superName,
     locators,
     methods,
   };
@@ -150,7 +152,7 @@ export function buildPageContext(project: Project, wsRoot: string, pagesDirAbs: 
 
 // Lines for one Page Object: name, locators, and what each method does.
 export function formatPage(p: PageSummary): string[] {
-  const lines = [`${p.packageName ? p.packageName + "." : ""}${p.className} (${p.file})`];
+  const lines = [`${p.packageName ? p.packageName + "." : ""}${p.className}${p.superName ? ` extends ${p.superName}` : ""} (${p.file})`];
   if (p.locators.length) {lines.push(`  locators: ${p.locators.map((l) => `${l.name}=${l.loc}`).join(", ")}`);}
   for (const m of p.methods) {
     const parts = [...m.does];

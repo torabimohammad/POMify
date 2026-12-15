@@ -116,6 +116,11 @@
           "default": true,
           "description": "Add missing 'import <pages>.<Class>;' lines to the written tests for every Page Object class they use."
         },
+        "gtopom.sharedComponents": {
+          "type": "boolean",
+          "default": true,
+          "description": "Direction 2: send a map of the whole suite, made from all original tests (elements used by many tests, screens), with rules for shared components (menus, tabs), and report elements that the answer copies from another Page Object."
+        },
         "gtopom.fixMechanicalJava": {
           "type": "boolean",
           "default": true,

@@ -12,7 +12,7 @@
 //
 // Also here: add missing imports of Page Object classes to a test file (a mechanical fix, no model call).
 import { blankComments, readClasses } from "../intent/javaText.js";
-import { Project } from "../intent/evaluate.js";
+import { Project, normLocator } from "../intent/evaluate.js";
 import { checkIntent } from "../intent/index.js";
 import { formatPage, summarizePage } from "./pageContext.js";
 const norm = (s) => blankComments(s).replace(/\s+/g, "");
@@ -123,8 +123,87 @@ export function existingCalledOnLine(line, testSource, existing) {
     }
     return [...new Set(out)].filter((x) => existing.has(x));
 }
+// ---------- copied elements (shared components) ----------
+// Runs 04-07: the same element (settings Save button, menu links, tabs) was defined in up to 5 classes.
+// A locator that the answer adds to a class, while another class already has it, is a copy.
+const BY_KIND = {
+    id: "id", name: "name", xpath: "xpath", cssSelector: "css", linkText: "linkText",
+    partialLinkText: "partialLinkText", className: "className", tagName: "tagName",
+};
+const MAX_COPY_PROBLEMS = 6;
+// Locators written in a Java source (fields and inline), with the field name when it is a field.
+export function ownLocators(source) {
+    const out = new Map();
+    const code = blankComments(source);
+    for (const m of code.matchAll(/\bBy\s*\.\s*(\w+)\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)/g)) {
+        const kind = BY_KIND[m[1]];
+        if (!kind) {
+            continue;
+        }
+        const loc = normLocator(kind, m[2].replace(/\\(.)/g, "$1"));
+        const before = code.slice(Math.max(code.lastIndexOf(";", m.index), code.lastIndexOf("{", m.index)) + 1, m.index);
+        const field = before.match(/(\w+)\s*=\s*$/)?.[1] ?? "";
+        if (!out.has(loc) || (!out.get(loc) && field)) {
+            out.set(loc, field);
+        }
+    }
+    return out;
+}
+export function copiedElements(base, files) {
+    // where each element is defined now (Page Object classes only, not tests)
+    const owners = new Map();
+    for (const [name, c] of base.classes) {
+        if (isTestSource(c.source)) {
+            continue;
+        }
+        for (const [loc, field] of ownLocators(c.source)) {
+            (owners.get(loc) ?? owners.set(loc, []).get(loc)).push({ cls: name, field });
+        }
+    }
+    const problems = [];
+    const addedBy = new Map(); // element -> answer classes that add it
+    for (const f of files) {
+        if (typeof f?.content !== "string" || !/\.java$/i.test(f.path ?? "") || isTestSource(f.content)) {
+            continue;
+        }
+        let classes;
+        try {
+            classes = readClasses(f.content, f.path);
+        }
+        catch {
+            continue;
+        }
+        for (const c of classes) {
+            const had = ownLocators(base.get(c.name)?.source ?? "");
+            for (const [loc, field] of ownLocators(c.source)) {
+                if (had.has(loc)) {
+                    continue;
+                }
+                (addedBy.get(loc) ?? addedBy.set(loc, []).get(loc)).push(c.name);
+                const other = (owners.get(loc) ?? []).find((o) => o.cls !== c.name);
+                if (!other) {
+                    continue;
+                }
+                problems.push({
+                    kind: "copied-element",
+                    message: `${c.name} adds the locator ${loc}${field ? ` (field ${field})` : ""}, but this element is already in ${other.cls}${other.field ? `.${other.field}` : ""}. Do not define the same element twice: call the method of ${other.cls} that uses it (or add a NEW method to ${other.cls}), and remove the copy from ${c.name}.`,
+                });
+            }
+        }
+    }
+    for (const [loc, classes] of addedBy) {
+        const set = [...new Set(classes)];
+        if (set.length > 1 && !owners.has(loc)) {
+            problems.push({
+                kind: "copied-element",
+                message: `The locator ${loc} is defined in ${set.join(" and ")}. Keep it in ONE class (a shared component class if many screens show it, e.g. a menu or tab bar) and call it from there.`,
+            });
+        }
+    }
+    return problems.slice(0, MAX_COPY_PROBLEMS);
+}
 // Check one model answer. `base` = the project on disk before this conversion.
-export function checkAnswer(base, originalSource, files) {
+export function checkAnswer(base, originalSource, files, opts = {}) {
     const list = Array.isArray(files) ? files : [];
     const tests = list.filter((f) => typeof f?.content === "string" && isTestSource(f.content));
     if (!tests.length) {
@@ -191,8 +270,11 @@ export function checkAnswer(base, originalSource, files) {
     }
     const calledNames = new Set([...blankComments(test.content).matchAll(/\.\s*(\w+)\s*\(/g)].map((m) => m[1]));
     problems.push(...conflicts.filter((c) => !c.member || used.has(c.member) || calledNames.has(c.member.split(".")[1])));
-    // lost waits last: the meaning problems are more important for the model
-    const rank = (p) => (p.kind === "lost-wait" ? 1 : 0);
+    if (opts.copies) {
+        problems.push(...copiedElements(base, list));
+    }
+    // lost waits and copies last: the meaning problems are more important for the model
+    const rank = (p) => (p.kind === "lost-wait" ? 1 : p.kind === "copied-element" ? 2 : 0);
     problems.sort((a, b) => rank(a) - rank(b));
     return { problems, report, testClass: report.generatedTest };
 }

@@ -63,7 +63,8 @@ export function buildUserE2E(
   basePackagePO: string,
   basePackageTEST: string,
   intentContract = "",
-  pageContext = "" // Direction 2: short summary of the existing Page Objects (replaces the JSON index)
+  pageContext = "", // Direction 2: short summary of the existing Page Objects (replaces the JSON index)
+  suiteMap = "" // Direction 2: map of the whole suite (shared elements, screens) from all original tests
 ): string {
   // 1) Heuristic analysis of the UI phases of the test
   const phases = analyzeUiPhases(e2eText);
@@ -100,7 +101,9 @@ ${PAGE_CONTEXT_RULES}
 \`\`\`json
 ${poIndexJson}
 \`\`\`
-`}
+`}${suiteMap ? `
+${suiteMap}
+` : ""}
 ANALYZED_UI_PHASES (heuristic segmentation of the UI flow in the E2E test):
 ${phasesDescription}
 

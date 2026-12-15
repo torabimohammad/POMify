@@ -101,6 +101,7 @@ export function summarizePage(project, className, wsRoot) {
         className,
         packageName: pkg,
         file: path.relative(wsRoot, cls.file).replace(/\\/g, "/"),
+        superName: cls.superName,
         locators,
         methods,
     };
@@ -144,7 +145,7 @@ export function buildPageContext(project, wsRoot, pagesDirAbs, testClassName) {
 }
 // Lines for one Page Object: name, locators, and what each method does.
 export function formatPage(p) {
-    const lines = [`${p.packageName ? p.packageName + "." : ""}${p.className} (${p.file})`];
+    const lines = [`${p.packageName ? p.packageName + "." : ""}${p.className}${p.superName ? ` extends ${p.superName}` : ""} (${p.file})`];
     if (p.locators.length) {
         lines.push(`  locators: ${p.locators.map((l) => `${l.name}=${l.loc}`).join(", ")}`);
     }
