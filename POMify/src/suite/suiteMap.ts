@@ -10,8 +10,17 @@
 // The model converts one test at a time and only sees the Page Objects made so far, so it cannot know that
 // "linkText:Users" will be needed by 8 tests. The original tests of the project DO show this, already at step 1:
 //   - elements used by many tests -> must exist once, in a shared component (menu, tabs) or a shared page (login);
-//   - elements used right after the same navigation click -> one screen -> one Page Object.
+//   - screens: which elements belong to the same page -> one Page Object per screen.
 // The map is the same for every test of the suite, so every conversion gets the same design hints.
+//
+// Screens (second version, after run 08): the model did not follow "one Page Object per screen", so POMify
+// now also splits the classes itself (screenSplit.ts) with the same screens. Rules, all from the test steps:
+//   1. a click on a LINK opens a new screen (linkText, or an xpath that ends with an <a>); tabs and buttons do not;
+//   2. text links that many tests click, or that are clicked on the first page after the start page (the page
+//      after login), are the MENU: one shared component class (NavigationMenu);
+//   3. every other element belongs to the screen where it is used most (reads count half);
+//      a link belongs to the screen where it is clicked, not to the screen it opens.
+// Checked against the human Page Objects of 5 BEWT apps (pair F1): old screens 0.28-0.46, new screens 0.53-0.61 (docs/12).
 
 import { traceTestClass, type Project } from "../intent/evaluate.js";
 import { isPageObjectFile } from "./pageContext.js";
@@ -28,8 +37,9 @@ export interface SharedElement {
 }
 
 export interface Screen {
-  after: string; // "click linkText:Users", or "start"
-  tests: number;
+  key: string; // START, MENU, or the link that opens the screen (e.g. "linkText:Users")
+  name: string; // suggested Page Object class name, e.g. "UsersPage", "NavigationMenu"
+  tests: number; // how many tests use the screen
   elements: string[];
 }
 
@@ -37,9 +47,16 @@ export interface SuiteMap {
   tests: string[];
   shared: SharedElement[];
   screens: Screen[];
+  screenOf: Map<string, string>; // element -> screen key
+  multi: Set<string>; // elements used on more than one screen (e.g. the same Save button id on two forms)
 }
 
-const MAX_SCREENS = 12;
+export const START = "START";
+export const MENU = "MENU";
+const HOME = "HOME"; // the first page after the start page (e.g. after login); its elements count for START
+export const MENU_CLASS = "NavigationMenu";
+
+const MAX_SCREENS = 14;
 const MAX_ELEMENTS = 8;
 
 // Minimum number of tests that use an element before we call it "shared".
@@ -47,16 +64,24 @@ export function sharedThreshold(testCount: number): number {
   return testCount >= 6 ? 3 : 2;
 }
 
+const isTextLink = (loc: string) => /^(linkText|partialLinkText):/.test(loc);
+export const isLink = (loc: string) => isTextLink(loc) || /^xpath:.*\/a(\[\d+\])?$/.test(loc);
+const isClick = (s: MapStep) => s.act === "click" || s.act === "submit";
+// links to different rows of the same table open the same kind of screen: ignore the row number
+export const screenKey = (loc: string) => (loc.startsWith("xpath:") ? loc.replace(/\btr\[\d+\]/g, "tr") : loc);
+
 // Pure part (unit tested): tests with their steps in order -> shared elements and screens.
 export function buildSuiteMap(tests: { name: string; steps: MapStep[] }[]): SuiteMap {
-  const empty: SuiteMap = { tests: tests.map((t) => t.name), shared: [], screens: [] };
+  const empty: SuiteMap = { tests: tests.map((t) => t.name), shared: [], screens: [], screenOf: new Map(), multi: new Set() };
   if (tests.length < 3) {return empty;}
   const usedBy = new Map<string, Set<string>>();
   const uses = new Map<string, Set<string>>();
+  const linkTests = new Map<string, Set<string>>();
   for (const t of tests) {
     for (const s of t.steps) {
       (usedBy.get(s.loc) ?? usedBy.set(s.loc, new Set()).get(s.loc)!).add(t.name);
       (uses.get(s.loc) ?? uses.set(s.loc, new Set()).get(s.loc)!).add(s.act);
+      if (isClick(s) && isTextLink(s.loc)) {(linkTests.get(s.loc) ?? linkTests.set(s.loc, new Set()).get(s.loc)!).add(t.name);}
     }
   }
   const min = sharedThreshold(tests.length);
@@ -64,42 +89,103 @@ export function buildSuiteMap(tests: { name: string; steps: MapStep[] }[]): Suit
     .filter(([, ts]) => ts.size >= min)
     .map(([loc, ts]) => ({ loc, tests: ts.size, uses: [...uses.get(loc)!].sort() }))
     .sort((a, b) => b.tests - a.tests || a.loc.localeCompare(b.loc));
-  const isShared = new Set(shared.map((s) => s.loc));
+  const sharedMenu = new Set([...linkTests].filter(([, ts]) => ts.size >= min).map(([loc]) => loc));
 
-  // screen of an element = the last click on a shared element before it (most frequent over all tests).
-  // Only actions count when the element has any: an assert that reads a field after "Save" would otherwise
-  // move the field to the screen after Save.
-  const seenAfter = new Map<string, { act: Map<string, Set<string>>; read: Map<string, Set<string>> }>();
-  const order: string[] = []; // first time we saw each element (stable output)
+  // votes: element -> screen key -> weight; tests: screen key -> tests
+  const votes = new Map<string, Map<string, number>>();
+  const screenTests = new Map<string, Set<string>>();
+  const order: string[] = [];
+  const vote = (loc: string, key: string, w: number, test: string) => {
+    if (!votes.has(loc)) {
+      votes.set(loc, new Map());
+      order.push(loc);
+    }
+    const m = votes.get(loc)!;
+    m.set(key, (m.get(key) ?? 0) + w);
+    (screenTests.get(key) ?? screenTests.set(key, new Set()).get(key)!).add(test);
+  };
+  const keyLoc = new Map<string, string>(); // screen key -> the link that opens it (first one seen)
   for (const t of tests) {
-    let after = "start";
+    let screen = START;
     for (const s of t.steps) {
-      if (isShared.has(s.loc)) {
-        if (s.act === "click" || s.act === "submit") {after = `${s.act} ${s.loc}`;}
+      const here = screen === HOME ? START : screen;
+      if (s.act === "read") {
+        vote(s.loc, here, 0.5, t.name);
         continue;
       }
-      if (!seenAfter.has(s.loc)) {
-        seenAfter.set(s.loc, { act: new Map(), read: new Map() });
-        order.push(s.loc);
+      if (isClick(s) && isLink(s.loc)) {
+        const menu = isTextLink(s.loc) && (sharedMenu.has(s.loc) || screen === HOME);
+        vote(s.loc, menu ? MENU : here, menu ? 100 : 1, t.name);
+        screen = screenKey(s.loc);
+        if (!keyLoc.has(screen)) {keyLoc.set(screen, s.loc);}
+        continue;
       }
-      const m = s.act === "read" ? seenAfter.get(s.loc)!.read : seenAfter.get(s.loc)!.act;
-      (m.get(after) ?? m.set(after, new Set()).get(after)!).add(t.name);
+      vote(s.loc, here, 1, t.name);
+      if (isClick(s) && screen === START) {screen = HOME;}
     }
   }
-  const screens = new Map<string, { tests: Set<string>; elements: string[] }>();
+  const screenOf = new Map<string, string>();
+  const multi = new Set<string>();
   for (const loc of order) {
-    const seen = seenAfter.get(loc)!;
-    const best = [...(seen.act.size ? seen.act : seen.read).entries()].sort((a, b) => b[1].size - a[1].size)[0];
-    const sc = screens.get(best[0]) ?? screens.set(best[0], { tests: new Set(), elements: [] }).get(best[0])!;
-    sc.elements.push(loc);
-    for (const n of best[1]) {sc.tests.add(n);}
+    let best = "";
+    let w = -1;
+    for (const [k, v] of votes.get(loc)!) {
+      if (v > w) {
+        best = k;
+        w = v;
+      }
+    }
+    screenOf.set(loc, best);
+    // also used on another screen (at least one action or two reads there)?
+    if (best !== MENU && [...votes.get(loc)!].some(([k, v]) => k !== best && v >= 1)) {multi.add(loc);}
   }
-  const screenList = [...screens.entries()]
-    .map(([after, v]) => ({ after, tests: v.tests.size, elements: v.elements }))
-    .filter((s) => s.elements.length >= 2 || s.tests >= 2)
-    .sort((a, b) => b.tests - a.tests || b.elements.length - a.elements.length)
-    .slice(0, MAX_SCREENS);
-  return { tests: tests.map((t) => t.name), shared, screens: screenList };
+  const byKey = new Map<string, string[]>();
+  for (const [loc, key] of screenOf) {(byKey.get(key) ?? byKey.set(key, []).get(key)!).push(loc);}
+
+  // names: menu, start page, then screens in order of their opening link
+  const names = new Map<string, string>();
+  const used = new Set<string>();
+  const unique = (n: string) => {
+    let out = n;
+    for (let i = 2; used.has(out); i++) {out = `${n.replace(/Page$/, "")}${i}Page`;}
+    used.add(out);
+    return out;
+  };
+  const nameOf = (key: string, depth = 0): string => {
+    if (names.has(key)) {return names.get(key)!;}
+    let n: string;
+    if (key === MENU) {n = MENU_CLASS;}
+    else if (key === START) {n = (byKey.get(START) ?? []).some((l) => /pass/i.test(l)) ? "LoginPage" : "StartPage";}
+    else {
+      const text = /^(?:linkText|partialLinkText):(.*)$/.exec(key)?.[1];
+      if (text && /^[A-Za-z][A-Za-z\s-]*$/.test(text.trim())) {
+        n = `${pascal(text)}Page`;
+      } else {
+        // a link in a table row or a link with data in its text (e.g. "Category001"): the detail page of the
+        // screen where the link is clicked
+        const parent = screenOf.get(keyLoc.get(key) ?? key);
+        const pn = parent && parent !== key && depth < 5 ? nameOf(parent, depth + 1) : "";
+        n = pn && pn !== MENU_CLASS ? `${pn.replace(/Page$/, "").replace(/(Detail)?\d*$/, "")}DetailPage` : "DetailPage";
+      }
+    }
+    n = unique(n);
+    names.set(key, n);
+    return n;
+  };
+  const screens: Screen[] = [...byKey.entries()].map(([key, elements]) => ({
+    key,
+    name: nameOf(key),
+    tests: screenTests.get(key)?.size ?? 0,
+    elements,
+  }));
+  screens.sort((a, b) => (a.key === MENU ? -1 : b.key === MENU ? 1 : b.tests - a.tests || b.elements.length - a.elements.length));
+  return { tests: tests.map((t) => t.name), shared, screens, screenOf, multi };
+}
+
+const STOP_WORDS = new Set(["a", "an", "the", "of", "to"]);
+function pascal(text: string): string {
+  const words = text.split(/[^A-Za-z]+/).filter((w) => w && !STOP_WORDS.has(w.toLowerCase())).slice(0, 4);
+  return words.map((w) => w[0].toUpperCase() + w.slice(1)).join("") || "Screen";
 }
 
 function isTestSource(src: string): boolean {
@@ -151,11 +237,13 @@ export function formatSuiteMap(map: SuiteMap): string {
     lines.push("Elements used by many tests (each one must exist only ONCE in the whole suite):");
     for (const s of map.shared) {lines.push(`  ${s.loc} — ${s.uses.join("/")}, ${s.tests} tests`);}
   }
-  if (map.screens.length) {
-    lines.push("Screens (elements used after the same click; the elements of one screen belong in ONE Page Object):");
-    for (const s of map.screens) {
+  const shown = map.screens.filter((s) => s.elements.length >= 2 || s.key === MENU).slice(0, MAX_SCREENS);
+  if (shown.length) {
+    lines.push("Screens (the elements of one screen belong in ONE Page Object, with this class name):");
+    for (const s of shown) {
       const els = s.elements.slice(0, MAX_ELEMENTS).join(", ") + (s.elements.length > MAX_ELEMENTS ? ", …" : "");
-      lines.push(`  after ${s.after} (${s.tests} test${s.tests === 1 ? "" : "s"}): ${els}`);
+      const what = s.key === MENU ? "shared menu component" : s.key === START ? "start page" : `opened by click ${s.key}`;
+      lines.push(`  ${s.name} (${what}, ${s.tests} test${s.tests === 1 ? "" : "s"}): ${els}`);
     }
   }
   lines.push(SHARED_COMPONENT_RULES);
@@ -164,14 +252,13 @@ export function formatSuiteMap(map: SuiteMap): string {
 
 export const SHARED_COMPONENT_RULES = [
   "How to use SUITE_MAP:",
-  "  - One Page Object per screen (a page, or a part of a page such as a tab). Do not put elements of different",
-  "    screens into one class. Name the class after the screen or component (e.g. UsersPage, CategoriesPage,",
-  "    AdminMenu), never after the test.",
-  "  - Menu links, tabs and buttons that are used by many tests and are shown on many screens are a SHARED COMPONENT:",
-  "    put them in one component class (e.g. AdminMenu, SettingsTabs) with one method per element. The test creates",
-  "    the component (new AdminMenu(driver)) and calls its method. A form that many tests use (e.g. login) is one page.",
+  "  - One Page Object per screen, named as in SUITE_MAP (if that class already exists, add to it). Do not put",
+  "    elements of different screens into one class, and never name a class after the test.",
+  `  - Menu links used on many screens are a SHARED COMPONENT (${MENU_CLASS}): one method per link. The test creates`,
+  `    the component (new ${MENU_CLASS}(driver)) and calls its method. A form that many tests use (e.g. login) is one page.`,
   "  - If an element of SUITE_MAP is already in EXISTING_PAGE_OBJECTS, call the method of that class. Never copy its",
   "    locator into another class. If no class has it yet, create it in the right component or screen class.",
+  "  - POMify moves methods that are in the wrong class to the class of their screen after your answer.",
 ].join("\n");
 
 // The whole map for one conversion (helper for extension.ts).

@@ -7,7 +7,7 @@ import { readFileSync, readdirSync } from "fs";
 import { fileURLToPath } from "url";
 import { Project } from "../../intent/index.js";
 import { readClasses } from "../../intent/javaText.js";
-import { buildSuiteMap, formatSuiteMap, originalTestSteps } from "../../suite/suiteMap.js";
+import { buildSuiteMap, formatSuiteMap, MENU, originalTestSteps, screenKey, START } from "../../suite/suiteMap.js";
 import { checkAnswer, copiedElements, ownLocators } from "../../suite/suiteCheck.js";
 import { formatPage, summarizePage } from "../../suite/pageContext.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -48,25 +48,47 @@ suite("suite map: shared elements and screens from the original tests", () => {
         assert.deepStrictEqual(shared, ["id:pass=6", "id:user=6", "name:save=6", "id:saveBtn=4"]);
         assert.deepStrictEqual(m.shared.find((s) => s.loc === "id:user").uses, ["type"]);
     });
-    test("menu links used by 2 tests are not shared with 6 tests, but they start screens only when shared", () => {
+    test("links clicked on the first page after login are the shared menu (even if only 2 tests use them)", () => {
         const m = buildSuiteMap(tests);
         assert.ok(!m.shared.some((s) => s.loc === "linkText:Users"));
-        // everything after login is one "screen" here, because the menu links are not shared
-        assert.ok(m.screens.some((s) => s.after === "click name:save" && s.elements.includes("linkText:Users")));
+        for (const l of ["linkText:Users", "linkText:Categories", "linkText:General"]) {
+            assert.strictEqual(m.screenOf.get(l), MENU);
+        }
+        assert.strictEqual(m.screens[0].name, "NavigationMenu");
+        assert.deepStrictEqual(m.screens.find((s) => s.key === START).elements, ["id:user", "id:pass", "name:save"]);
+        assert.strictEqual(m.screens.find((s) => s.key === START).name, "LoginPage");
     });
-    test("with a lower count, menu links are shared and split the screens", () => {
-        const few = tests.slice(0, 4); // 4 tests -> threshold 2
-        const m = buildSuiteMap(few);
-        assert.ok(m.shared.some((s) => s.loc === "linkText:Users" && s.tests === 2));
-        const users = m.screens.find((s) => s.after === "click linkText:Users");
-        const cats = m.screens.find((s) => s.after === "click linkText:Categories");
-        assert.ok(users.elements.includes("id:addUser") && users.elements.includes("id:row2"));
+    test("a click on a link opens a new screen, named after the link; buttons do not", () => {
+        const m = buildSuiteMap(tests);
+        const users = m.screens.find((s) => s.key === "linkText:Users");
+        const cats = m.screens.find((s) => s.key === "linkText:Categories");
+        assert.strictEqual(users.name, "UsersPage");
+        assert.ok(users.elements.includes("id:addUser") && users.elements.includes("id:row2") && users.elements.includes("id:newName"));
         assert.ok(cats.elements.includes("id:catName") && !cats.elements.includes("id:addUser"));
+    });
+    test("a link in a table row opens the detail page of the screen where it is clicked", () => {
+        const row = "xpath://table/tbody/tr[2]/td[1]/a";
+        const t2 = [
+            ...tests,
+            { name: "EditUser", steps: [...login, click("linkText:Users"), click(row), type("id:email"), click("id:saveBtn")] },
+            { name: "EditUser2", steps: [...login, click("linkText:Users"), click(row), type("id:email")] },
+        ];
+        const m = buildSuiteMap(t2);
+        assert.strictEqual(m.screenOf.get(row), "linkText:Users"); // the link itself is on the users list
+        const key = screenKey(row);
+        assert.strictEqual(key, "xpath://table/tbody/tr/td[1]/a"); // rows of one table open the same kind of screen
+        assert.strictEqual(m.screens.find((s) => s.key === key).name, "UsersDetailPage");
+        assert.strictEqual(m.screenOf.get("id:email"), key);
+    });
+    test("an element used on two screens is marked as multi (it does not decide a screen)", () => {
+        const m = buildSuiteMap(tests);
+        assert.ok(m.multi.has("id:saveBtn")); // the same Save button on users, categories and settings
+        assert.ok(!m.multi.has("id:newName") && !m.multi.has("linkText:Users"));
     });
     test("a field read after Save stays in the screen where it is typed", () => {
         const m = buildSuiteMap(tests);
-        const after = m.screens.find((s) => s.elements.includes("id:footer")).after;
-        assert.notStrictEqual(after, "click id:saveBtn");
+        assert.strictEqual(m.screenOf.get("id:footer"), "linkText:General");
+        assert.strictEqual(m.screens.find((s) => s.key === "linkText:General").name, "GeneralPage");
     });
     test("fewer than 3 tests: no map, no prompt text", () => {
         const m = buildSuiteMap(tests.slice(0, 2));
@@ -78,6 +100,8 @@ suite("suite map: shared elements and screens from the original tests", () => {
         assert.match(text, /SUITE_MAP \(made from all 6 original tests/);
         assert.match(text, /id:saveBtn — click, 4 tests/);
         assert.match(text, /SHARED COMPONENT/);
+        assert.match(text, /NavigationMenu \(shared menu component/);
+        assert.match(text, /UsersPage \(opened by click linkText:Users, 2 tests\)/);
     });
     test("only original tests are read, generated tests (calling Page Objects) are skipped", () => {
         const p = baseProject();

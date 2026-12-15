@@ -9,6 +9,7 @@ import { showMaterializeReportUI } from "./reporting/materializeReport.js";
 import { getJavaClassName } from "./materializer/standardizer.js";
 import { buildPageContext } from "./suite/pageContext.js";
 import { suiteMapText } from "./suite/suiteMap.js";
+import { splitByScreens, verifySplit } from "./suite/screenSplit.js";
 import { checkAnswer, problemScore, buildFollowUp, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
 import { fixMechanicalJava, declaredClasses } from "./suite/javaFixes.js";
 import { loadProject, extractIntent, buildIntentContract, checkIntent, formatIntentMarkdown, } from "./intent/index.js";
@@ -84,6 +85,8 @@ function getConfiguration() {
         // Direction 2: add missing "import pages.X;" lines to the written tests (no model call)
         addPageObjectImports: cfg.get("gtopom.addPageObjectImports") ?? true,
         fixMechanicalJava: cfg.get("gtopom.fixMechanicalJava") ?? true,
+        // Direction 2: after writing, move Page Object methods to the class of their screen (no model call)
+        splitByScreen: cfg.get("gtopom.splitByScreen") ?? true,
         // local models (Ollama) can need more than the openai SDK default of 10 minutes
         // 0 = no time limit
         requestTimeoutMinutes: Math.max(0, Number(cfg.get("gtopom.requestTimeoutMinutes") ?? 10)),
@@ -230,12 +233,16 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
     }
     // Direction 2: one map of the whole suite (from all original tests): shared elements and screens.
     let suiteMap = "";
-    if (cfg.sharedComponents) {
+    let screenMap;
+    if (cfg.sharedComponents || cfg.splitByScreen) {
         try {
             const project = await loadProject(wsRoot);
             const pagesDirAbs = path.join(outAbsPO, ...cfg.basePackagePO.split("."));
             const m = suiteMapText(project, pagesDirAbs);
-            suiteMap = m.text;
+            screenMap = m.map;
+            if (cfg.sharedComponents) {
+                suiteMap = m.text;
+            }
             trace(runId, "suiteMap", { chars: suiteMap.length, tests: m.map.tests.length, shared: m.map.shared.length, screens: m.map.screens.length });
         }
         catch (e) {
@@ -304,6 +311,9 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
     }
     if (cfg.fixMechanicalJava) {
         record.mechanicalFixes = await fixMechanicalInWrittenFiles(summary, [outAbsPO, outAbsTEST], inputFile, runId);
+    }
+    if (cfg.splitByScreen && screenMap) {
+        record.split = await splitPageObjects(wsRoot, path.join(outAbsPO, ...cfg.basePackagePO.split(".")), outAbsTEST, screenMap, inputFile, summary, runId);
     }
     const intent = cfg.intentCheck ? await runIntentCheck(wsRoot, sourceText, summary, runId) : [];
     record.totalSeconds = Math.round((Date.now() - started) / 1000);
@@ -480,6 +490,79 @@ async function fixMechanicalInWrittenFiles(summary, rootsAbs, inputFile, runId) 
         trace(runId, "fixMechanicalJava:error", String(e));
     }
     return out;
+}
+// Direction 2: move Page Object methods to the class of their screen (screens from the original tests, no model call).
+// Nothing is written when a test would do different steps after the split.
+async function splitPageObjects(wsRoot, pagesDirAbs, testsRootAbs, map, inputFile, summary, runId) {
+    try {
+        const input = inputFile ? path.resolve(inputFile).toLowerCase() : "";
+        const readAll = async (dir, out, skip) => {
+            let entries;
+            try {
+                entries = await fs.readdir(dir, { withFileTypes: true });
+            }
+            catch {
+                return;
+            }
+            for (const e of entries) {
+                const full = path.join(dir, e.name);
+                if (e.isDirectory()) {
+                    await readAll(full, out, skip);
+                }
+                else if (e.name.endsWith(".java") && !skip(full)) {
+                    out.push({ file: full, source: await fs.readFile(full, "utf8") });
+                }
+            }
+        };
+        const pages = [];
+        await readAll(pagesDirAbs, pages, () => false);
+        const pageFiles = new Set(pages.map((p) => path.resolve(p.file).toLowerCase()));
+        const others = [];
+        await readAll(testsRootAbs, others, (f) => pageFiles.has(path.resolve(f).toLowerCase()) || path.resolve(f).toLowerCase() === input);
+        const names = new Map(map.screens.map((s) => [s.key, s.name]));
+        const res = splitByScreens(pages, others, { screenOf: map.screenOf, names, multi: map.multi });
+        const out = {
+            moves: res.moves.map((m) => `${m.from}.${m.method} -> ${m.to}${m.merged ? " (merged)" : ""}`),
+            created: res.created,
+            deleted: res.deleted.map((f) => path.relative(wsRoot, f)),
+            skipped: res.skipped.map((x) => `${x.from}.${x.method} -> ${x.to}: ${x.reason}`),
+        };
+        if (!res.moves.length) {
+            trace(runId, "split", { moves: 0, skipped: res.skipped.length });
+            return out;
+        }
+        const changed = verifySplit(await loadProject(wsRoot), res, others);
+        if (changed.length) {
+            out.undone = changed;
+            trace(runId, "split:undone", changed);
+            return out;
+        }
+        for (const f of res.files) {
+            await fs.writeFile(f.file, f.source, "utf8");
+        }
+        for (const f of res.deleted) {
+            await fs.rm(f, { force: true });
+        }
+        summary.reports = summary.reports ?? [];
+        for (const r of summary.reports) {
+            if (res.deleted.some((d) => path.resolve(d) === path.resolve(r.filePath))) {
+                r.action = "skipped";
+                r.reason = "split by screen: all methods moved to other Page Objects";
+            }
+        }
+        for (const name of res.created) {
+            const file = res.files.find((f) => path.basename(f.file) === `${name}.java`)?.file;
+            if (file) {
+                summary.reports.push({ filePath: file, addedMethods: 0, skippedExisting: 0, addedImports: 0, action: "created", reason: "split by screen" });
+            }
+        }
+        trace(runId, "split", { moves: res.moves.length, created: res.created, deleted: out.deleted, skipped: res.skipped.length });
+        return out;
+    }
+    catch (e) {
+        trace(runId, "split:error", String(e));
+        return undefined;
+    }
 }
 async function saveRunRecord(wsRoot, record) {
     try {

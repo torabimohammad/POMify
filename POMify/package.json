@@ -116,6 +116,11 @@
           "default": true,
           "description": "Add missing 'import <pages>.<Class>;' lines to the written tests for every Page Object class they use."
         },
+        "gtopom.splitByScreen": {
+          "type": "boolean",
+          "default": true,
+          "description": "Direction 2: after each conversion, move Page Object methods to the class of their screen (screens come from the original tests, no model call) and rewrite the calls in the generated tests. Undone when a test would do different steps."
+        },
         "gtopom.sharedComponents": {
           "type": "boolean",
           "default": true,
