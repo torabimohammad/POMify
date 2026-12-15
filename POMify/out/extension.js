@@ -9,8 +9,8 @@ import { showMaterializeReportUI } from "./reporting/materializeReport.js";
 import { getJavaClassName } from "./materializer/standardizer.js";
 import { buildPageContext } from "./suite/pageContext.js";
 import { suiteMapText } from "./suite/suiteMap.js";
-import { splitByScreens, verifySplit } from "./suite/screenSplit.js";
-import { checkAnswer, problemScore, buildFollowUp, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
+import { splitSafely } from "./suite/screenSplit.js";
+import { checkAnswer, problemScore, buildFollowUp, keepNewVersions, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
 import { fixMechanicalJava, declaredClasses } from "./suite/javaFixes.js";
 import { loadProject, extractIntent, buildIntentContract, checkIntent, formatIntentMarkdown, } from "./intent/index.js";
 const SECRET_KEY_OPENAI = "OPENAI_API_KEY"; // Need to generate key from OpenAI Api keys
@@ -273,7 +273,7 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
         record.rawAnswer = answer.raw;
         data = answer.data;
         if (cfg.suiteCheck) {
-            data = await suiteCheckAndFollowUp(openai, cfg.OpenAI_model, systemPrompt, userPrompt, answer, wsRoot, sourceText, record, runId, { copies: cfg.sharedComponents });
+            data = await suiteCheckAndFollowUp(openai, cfg.OpenAI_model, systemPrompt, userPrompt, answer, wsRoot, sourceText, record, runId, { copies: cfg.sharedComponents, multi: screenMap?.multi });
         }
     }
     catch (e) {
@@ -303,6 +303,7 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
         protectedFiles: inputFile ? [inputFile] : [],
         inputClassName: getJavaClassName(sourceText) ?? testBaseName,
         poIndex,
+        screenNames: new Set(screenMap?.screens.map((s) => s.name) ?? []),
     };
     const summary = await materializeGeneratedFiles(data, opts);
     trace(runId, "materialize:done", summary);
@@ -341,6 +342,19 @@ async function suiteCheckAndFollowUp(openai, model, systemPrompt, userPrompt, fi
     if (!c1.problems.length) {
         return first.data;
     }
+    // a better version of an existing method is kept under a new name (no model call)
+    const use = (data, k) => {
+        if (!k.renamed.length) {
+            return data;
+        }
+        record.suiteCheck.keptVersions = k.renamed;
+        trace(runId, "suiteCheck:keptVersions", k.renamed);
+        return { ...data, files: k.files };
+    };
+    const k1 = keepNewVersions(base, sourceText, first.data?.files, c1, opts);
+    if (!k1.check.problems.length) {
+        return use(first.data, k1);
+    }
     const followUp = buildFollowUp(c1.problems, base, classesInProblems(c1.problems, base), wsRoot);
     const t = Date.now();
     try {
@@ -354,10 +368,11 @@ async function suiteCheckAndFollowUp(openai, model, systemPrompt, userPrompt, fi
         record.suiteCheck.followUpRawAnswer = second.raw;
         const c2 = checkAnswer(base, sourceText, second.data?.files, opts);
         record.suiteCheck.problemsAfter = fmt(c2.problems);
-        trace(runId, "suiteCheck:followUp", { before: problemScore(c1), after: problemScore(c2) });
-        if (problemScore(c2) < problemScore(c1)) {
+        const k2 = keepNewVersions(base, sourceText, second.data?.files, c2, opts);
+        trace(runId, "suiteCheck:followUp", { before: problemScore(k1.check), after: problemScore(k2.check) });
+        if (problemScore(k2.check) < problemScore(k1.check)) {
             record.suiteCheck.used = "followUp";
-            return second.data;
+            return use(second.data, k2);
         }
     }
     catch (e) {
@@ -368,7 +383,7 @@ async function suiteCheckAndFollowUp(openai, model, systemPrompt, userPrompt, fi
         }
         trace(runId, "suiteCheck:followUp:error", record.suiteCheck.error);
     }
-    return first.data;
+    return use(first.data, k1);
 }
 // Direction 2: add "import <pages>.<Class>;" for Page Objects that a written test uses but does not import.
 async function addPageImportsToTests(summary, pagesDirAbs, inputFile, runId) {
@@ -492,7 +507,7 @@ async function fixMechanicalInWrittenFiles(summary, rootsAbs, inputFile, runId) 
     return out;
 }
 // Direction 2: move Page Object methods to the class of their screen (screens from the original tests, no model call).
-// Nothing is written when a test would do different steps after the split.
+// A move that would change the steps of a test is left out.
 async function splitPageObjects(wsRoot, pagesDirAbs, testsRootAbs, map, inputFile, summary, runId) {
     try {
         const input = inputFile ? path.resolve(inputFile).toLowerCase() : "";
@@ -520,21 +535,20 @@ async function splitPageObjects(wsRoot, pagesDirAbs, testsRootAbs, map, inputFil
         const others = [];
         await readAll(testsRootAbs, others, (f) => pageFiles.has(path.resolve(f).toLowerCase()) || path.resolve(f).toLowerCase() === input);
         const names = new Map(map.screens.map((s) => [s.key, s.name]));
-        const res = splitByScreens(pages, others, { screenOf: map.screenOf, names, multi: map.multi });
+        const { res, undone, changedTests } = splitSafely(await loadProject(wsRoot), pages, others, { screenOf: map.screenOf, names, multi: map.multi });
         const out = {
             moves: res.moves.map((m) => `${m.from}.${m.method} -> ${m.to}${m.merged ? " (merged)" : ""}`),
             created: res.created,
             deleted: res.deleted.map((f) => path.relative(wsRoot, f)),
             skipped: res.skipped.map((x) => `${x.from}.${x.method} -> ${x.to}: ${x.reason}`),
         };
+        if (undone.length) {
+            out.undone = changedTests;
+            out.undoneMoves = undone.map((m) => `${m.from}.${m.method} -> ${m.to}`);
+            trace(runId, "split:undone", { tests: changedTests, moves: out.undoneMoves });
+        }
         if (!res.moves.length) {
             trace(runId, "split", { moves: 0, skipped: res.skipped.length });
-            return out;
-        }
-        const changed = verifySplit(await loadProject(wsRoot), res, others);
-        if (changed.length) {
-            out.undone = changed;
-            trace(runId, "split:undone", changed);
             return out;
         }
         for (const f of res.files) {

@@ -7,7 +7,7 @@ import { readFileSync, readdirSync } from "fs";
 import { fileURLToPath } from "url";
 import { Project } from "../../intent/index.js";
 import { readClasses } from "../../intent/javaText.js";
-import { checkAnswer, problemScore, buildFollowUp, classesInProblems, addMissingPageImports, mergeAnswerIntoProject, pageClassOf, existingCalledOnLine } from "../../suite/suiteCheck.js";
+import { checkAnswer, keepNewVersions, problemScore, buildFollowUp, classesInProblems, addMissingPageImports, mergeAnswerIntoProject, pageClassOf, existingCalledOnLine } from "../../suite/suiteCheck.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, "..", "..", "..", "fixtures", "suite");
 const PAGES = path.join(ROOT, "pages");
@@ -167,6 +167,71 @@ suite("suite: check of a model answer", () => {
         assert.match(text, /pages\.ContentPage \(pages\/ContentPage\.java\)/);
         assert.match(text, /void deletePost\(\) -> click xpath:.*tr\[3\]/);
         assert.match(text, /Send the COMPLETE corrected answer/);
+    });
+});
+suite("suite: shared buttons and wrong new steps (run 09)", () => {
+    const SAVE = `  private final By saveBtn = By.id("theSave");
+  public void clickSave() { driver.findElement(saveBtn).click(); }`;
+    const other = { path: "src/test/java/pages/OtherPage.java", content: contentPageFile(SAVE).content.replace(/ContentPage/g, "OtherPage") };
+    test("an element on several screens is not reported as a copy", () => {
+        const base = mergeAnswerIntoProject(baseProject(), [other]).project;
+        const files = [contentPageFile(SAVE), testFile("    contentPage.clickSave();")];
+        const copies = (multi) => checkAnswer(base, ORIGINAL, files, { copies: true, multi }).problems.filter((p) => p.kind === "copied-element");
+        assert.ok(copies().some((p) => /id:theSave/.test(p.message)));
+        assert.deepStrictEqual(copies(new Set(["id:theSave"])).filter((p) => /id:theSave/.test(p.message)), []);
+    });
+    test("an answer with a copied element is better than an answer with a wrong step", () => {
+        const base = mergeAnswerIntoProject(baseProject(), [other]).project;
+        const score = (n, extra = "") => problemScore(checkAnswer(base, ORIGINAL, [
+            contentPageFile(`  public void openIt() { driver.findElement(By.linkText("${n}")).click(); }\n${extra}`),
+            testFile("    contentPage.openIt();"),
+        ], { copies: true }));
+        assert.ok(score("Content", SAVE) < score("Wrong"));
+    });
+    test("a NEW method that clicks another element than the original step is 'wrong-step'", () => {
+        const c = checkAnswer(baseProject(), ORIGINAL, [
+            contentPageFile("  public void openWrong() { driver.findElement(By.linkText(\"Wrong\")).click(); }"),
+            testFile("    contentPage.openWrong();"),
+        ]);
+        const p = c.problems.filter((x) => x.kind === "wrong-step");
+        assert.strictEqual(p.length, 1);
+        assert.match(p[0].message, /ContentPage\.openWrong/);
+        assert.match(p[0].message, /linkText:Wrong/);
+    });
+});
+suite("suite: keep a better version of an existing method (run 09)", () => {
+    // original DeletePostTest clicks linkText:Content; the existing method clicks something else
+    const wrong = (n) => `  public void openList() { driver.findElement(By.linkText("${n}")).click(); }`;
+    const start = () => mergeAnswerIntoProject(baseProject(), [contentPageFile(wrong("Wrong"))]).project;
+    const answer = [contentPageFile(wrong("Content")), testFile("    contentPage.openList();")];
+    test("the new version gets its own name and the test calls it; the old method does not change", () => {
+        const base = start();
+        const c = checkAnswer(base, ORIGINAL, answer);
+        const k = keepNewVersions(base, ORIGINAL, answer, c);
+        assert.deepStrictEqual(k.renamed, ["ContentPage.openList -> openList2"]);
+        assert.match(k.files[0].content, /void openList2\(\) \{ driver\.findElement\(By\.linkText\("Content"\)\)/);
+        assert.match(k.files[1].content, /contentPage\.openList2\(\);/);
+        assert.ok(problemScore(k.check) < problemScore(c));
+        assert.ok(/openList\(\)/.test(answer[0].content)); // the input is not changed
+        // the next test sends the same version again: the same name is used, not openList3
+        const later = mergeAnswerIntoProject(base, k.files).project;
+        later.classes.delete("DeletePostTestPOMTest");
+        assert.deepStrictEqual(keepNewVersions(later, ORIGINAL, answer, checkAnswer(later, ORIGINAL, answer)).renamed, ["ContentPage.openList -> openList2"]);
+    });
+    test("the same step written in another way is not kept as a second method", () => {
+        const base = mergeAnswerIntoProject(baseProject(), [contentPageFile(wrong("Content"))]).project;
+        const files = [
+            contentPageFile('  private final By link = By.linkText("Content");\n  public void openList() { driver.findElement(link).click(); }'),
+            testFile("    contentPage.openList();"),
+        ];
+        const c = checkAnswer(base, ORIGINAL, files);
+        assert.ok(c.problems.some((p) => p.kind === "conflict"));
+        assert.deepStrictEqual(keepNewVersions(base, ORIGINAL, files, c).renamed, []);
+    });
+    test("a version that does not make the test better is not kept", () => {
+        const base = mergeAnswerIntoProject(baseProject(), [contentPageFile(wrong("Content"))]).project;
+        const files = [contentPageFile(wrong("Wrong")), testFile("    contentPage.openList();")];
+        assert.deepStrictEqual(keepNewVersions(base, ORIGINAL, files, checkAnswer(base, ORIGINAL, files)).renamed, []);
     });
 });
 suite("suite: add missing Page Object imports", () => {

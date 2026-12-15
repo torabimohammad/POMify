@@ -2,6 +2,7 @@
 import { parseJavaUnit } from "../parser/javaAst.js";
 import type { ParsedMethod as AstParsedMethod } from "../parser/javaAst.js";
 import { RE_METHOD_HEADER_BLOCK, RESERVED } from "./mergeJava.constants.js";
+import { onlyMainClass } from "./mergeJava.types.js";
 
 export type MethodSig = { name: string; paramCount: number };
 export type MethodBlock = { text: string; sig: MethodSig | null };
@@ -36,7 +37,7 @@ export function tryGetFirstClassName(src: string): string | null {
   }
 }
 
-// Extraction methods
+// Extraction methods: only those of the class itself, not of inner or helper classes in the same file
 export function extractMethodBlocksRobust(
   src: string,
   className: string | null
@@ -44,7 +45,7 @@ export function extractMethodBlocksRobust(
   const blocks: MethodBlock[] = [];
   RE_METHOD_HEADER_BLOCK.lastIndex = 0;
 
-  for (const m of src.matchAll(RE_METHOD_HEADER_BLOCK)) {
+  for (const m of onlyMainClass(src, className).matchAll(RE_METHOD_HEADER_BLOCK)) {
     const startIdx = m.index!;
     const methodName = (m[1] ?? "").trim();
 

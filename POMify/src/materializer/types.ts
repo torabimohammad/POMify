@@ -17,6 +17,8 @@ export type MaterializeOptions = {
     debug?: boolean;
     //Standard trashold for Jaro–Winkler similarity
     standardThreshold?: number;
+    // Names of the screens of the suite (SUITE_MAP): a class with such a name is never redirected to a similar one.
+    screenNames?: Set<string>;
     // The original test is never changed: POMify must not write into these files (absolute paths).
     protectedFiles?: string[];
     // Class name of the original test. A generated test with the same name is renamed to <Name>POMTest.

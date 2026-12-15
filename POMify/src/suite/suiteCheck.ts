@@ -12,12 +12,12 @@
 //
 // Also here: add missing imports of Page Object classes to a test file (a mechanical fix, no model call).
 
-import { blankComments, readClasses, type JavaClass } from "../intent/javaText.js";
+import { blankComments, matchBracket, readClasses, splitTopLevel, type JavaClass } from "../intent/javaText.js";
 import { Project, normLocator } from "../intent/evaluate.js";
 import { checkIntent, type IntentReport } from "../intent/index.js";
 import { formatPage, summarizePage } from "./pageContext.js";
 
-export type SuiteProblemKind = "missing-method" | "unknown-class" | "wrong-reuse" | "skipped-step" | "conflict" | "no-test" | "not-refactored" | "lost-wait" | "copied-element";
+export type SuiteProblemKind = "missing-method" | "unknown-class" | "wrong-reuse" | "skipped-step" | "conflict" | "no-test" | "not-refactored" | "lost-wait" | "copied-element" | "wrong-step";
 
 export interface SuiteProblem {
   kind: SuiteProblemKind;
@@ -158,7 +158,9 @@ export function ownLocators(source: string): Map<string, string> {
   return out;
 }
 
-export function copiedElements(base: Project, files: AnswerFile[]): SuiteProblem[] {
+// `multi`: elements that are on several screens (from SUITE_MAP), e.g. a Save button with the same id on two forms.
+// Each screen may have its own: telling the model to use the other page's button broke two tests in run 09.
+export function copiedElements(base: Project, files: AnswerFile[], multi: Set<string> = new Set()): SuiteProblem[] {
   // where each element is defined now (Page Object classes only, not tests)
   const owners = new Map<string, { cls: string; field: string }[]>();
   for (const [name, c] of base.classes) {
@@ -178,7 +180,7 @@ export function copiedElements(base: Project, files: AnswerFile[]): SuiteProblem
     for (const c of classes) {
       const had = ownLocators(base.get(c.name)?.source ?? "");
       for (const [loc, field] of ownLocators(c.source)) {
-        if (had.has(loc)) {continue;}
+        if (had.has(loc) || multi.has(loc)) {continue;}
         (addedBy.get(loc) ?? addedBy.set(loc, []).get(loc)!).push(c.name);
         const other = (owners.get(loc) ?? []).find((o) => o.cls !== c.name);
         if (!other) {continue;}
@@ -203,6 +205,7 @@ export function copiedElements(base: Project, files: AnswerFile[]): SuiteProblem
 
 export interface CheckOptions {
   copies?: boolean; // report copied elements (setting gtopom.sharedComponents)
+  multi?: Set<string>; // elements on several screens: never reported as copies
 }
 
 // Check one model answer. `base` = the project on disk before this conversion.
@@ -253,6 +256,17 @@ export function checkAnswer(base: Project, originalSource: string, files: Answer
         kind: "wrong-reuse",
         message: `${s.id} must be: ${s.original.summary}. You reused ${m}, but it does: ${s.generated!.summary}. This is another element/value. Do not use ${m} for this step: write a NEW method that does exactly the original step.`,
       });
+    } else if (s.generated) {
+      // the value is not known because a method is missing: that is reported already
+      if (/ \? unknown /.test(` ${s.generated.summary} `) && problems.some((p) => p.kind === "missing-method" || p.kind === "unknown-class")) {continue;}
+      // new code with a wrong element, value or check. Run 09: a new "Save" method clicked the button of another
+      // page; nobody told the model, and 4 later tests reused the method.
+      const by = via.length ? ` (in ${via[via.length - 1]})` : "";
+      const why = s.notes.length ? ` Difference: ${s.notes.join("; ")}.` : "";
+      problems.push({
+        kind: "wrong-step",
+        message: `${s.id} must be: ${s.original.summary} (original line ${s.original.line}: ${s.original.text.trim()}). Your answer does${by}: ${s.generated.summary}.${why} Do exactly the original step: the same locator, the same value, the same comparison.`,
+      });
     }
   }
   // A method conflict only matters when the new test uses that method (directly or through another method):
@@ -262,7 +276,7 @@ export function checkAnswer(base: Project, originalSource: string, files: Answer
   for (const x of report.extra) {for (const v of x.via) {used.add(v);}}
   const calledNames = new Set([...blankComments(test.content).matchAll(/\.\s*(\w+)\s*\(/g)].map((m) => m[1]));
   problems.push(...conflicts.filter((c) => !c.member || used.has(c.member) || calledNames.has(c.member.split(".")[1])));
-  if (opts.copies) {problems.push(...copiedElements(base, list));}
+  if (opts.copies) {problems.push(...copiedElements(base, list, opts.multi));}
   // lost waits and copies last: the meaning problems are more important for the model
   const rank = (p: SuiteProblem) => (p.kind === "lost-wait" ? 1 : p.kind === "copied-element" ? 2 : 0);
   problems.sort((a, b) => rank(a) - rank(b));
@@ -270,10 +284,83 @@ export function checkAnswer(base: Project, originalSource: string, files: Answer
 }
 
 // How bad an answer is (to choose between the first answer and the corrected one). Lower is better.
+// A copied element is only a design problem: it never weighs more than a wrong step.
 export function problemScore(c: AnswerCheck): number {
   if (!c.report) {return 1_000;}
   const violations = c.report.issues.filter((i) => i.severity === "violation").length;
-  return violations * 10 + c.problems.length;
+  const copies = c.problems.filter((p) => p.kind === "copied-element").length;
+  return violations * 10 + (c.problems.length - copies) + copies / 10;
+}
+
+// Number of arguments of the call or declaration whose "(" is at `open`.
+function argCount(code: string, open: number): number {
+  const close = matchBracket(code, open);
+  return close < 0 ? -1 : splitTopLevel(code.slice(open + 1, close), ",", true).filter((x) => x.trim()).length;
+}
+
+// The model sends a method that already exists, with other steps. The merge keeps the old version, so the test would do
+// the old steps. Run 09: one wrong "Save" method was used by 4 later tests, although the model sent a correct version 3 times.
+// Here the new version gets its own name (clickSave -> clickSave2) and the new test calls that one. Only for methods the
+// test calls, and only when the STEPS of the test get better (two texts of the same step are no reason). The existing method, and the tests that use it, do not change.
+export function keepNewVersions(base: Project, originalSource: string, files: AnswerFile[], check: AnswerCheck, opts: CheckOptions = {}): { files: AnswerFile[]; check: AnswerCheck; renamed: string[] } {
+  let best = { files, check, renamed: [] as string[] };
+  for (const p of check.problems) {
+    if (p.kind !== "conflict" || !p.member) {continue;}
+    const [cls, method] = p.member.split(".");
+    const next = renameNewVersion(base, best.files, cls, method);
+    if (!next) {continue;}
+    const c = checkAnswer(base, originalSource, next.files, opts);
+    if (wrongSteps(c) < wrongSteps(best.check) && problemScore(c) < problemScore(best.check)) {best = { files: next.files, check: c, renamed: [...best.renamed, `${cls}.${method} -> ${next.name}`] };}
+  }
+  return best;
+}
+
+// Steps and checks of the original test that the new test does not do exactly, and steps it does too much.
+const wrongSteps = (c: AnswerCheck) => (c.report ? c.report.stepMap.filter((s) => s.status !== "kept").length + c.report.extra.length : Infinity);
+
+function renameNewVersion(base: Project, files: AnswerFile[], cls: string, method: string): { files: AnswerFile[]; name: string } | undefined {
+  const old = base.get(cls);
+  const page = files.find((f) => typeof f?.content === "string" && !isTestSource(f.content) && readClasses(f.content, f.path).some((c) => c.name === cls));
+  const mine = page && readClasses(page.content, page.path).find((c) => c.name === cls);
+  if (!old || !page || !mine) {return undefined;}
+  const now = mine.methods.find((m) => m.name === method && old.methods.some((o) => o.name === method && o.params.length === m.params.length && norm(o.body) !== norm(m.body)));
+  if (!now) {return undefined;}
+  const argc = now.params.length;
+  // a free name, or the name of an earlier kept version that is the same method
+  let name = "";
+  for (let i = 2; !name; i++) {
+    const n = `${method}${i}`;
+    if (mine.methods.some((m) => m.name === n)) {continue;}
+    const there = old.methods.find((m) => m.name === n);
+    if (!there || (there.params.length === argc && norm(there.body) === norm(now.body))) {name = n;}
+  }
+  const rename = (src: string, re: RegExp, keep: (at: number) => boolean = () => true) => {
+    const code = blankComments(src);
+    let out = src;
+    for (const m of [...code.matchAll(re)].reverse()) {
+      const open = m.index! + m[0].length - 1;
+      const at = m.index! + m[0].lastIndexOf(method);
+      if (argCount(code, open) === argc && keep(open)) {out = out.slice(0, at) + name + out.slice(at + method.length);}
+    }
+    return out;
+  };
+  // the declaration: the last "name(" before the method body
+  const head = blankComments(page.content).slice(0, now.bodyOffset);
+  const decl = Math.max(...[...head.matchAll(new RegExp(`\\b${method}\\s*\\(`, "g"))].map((m) => m.index! + m[0].length - 1));
+  const pageSource = rename(page.content, new RegExp(`\\b${method}\\s*\\(`, "g"), (open) => open === decl);
+  if (pageSource === page.content) {return undefined;}
+  let called = false;
+  const out = files.map((f) => {
+    if (f === page) {return { ...f, content: pageSource };}
+    if (typeof f?.content !== "string" || !isTestSource(f.content)) {return f;}
+    let src = rename(f.content, new RegExp(`\\bnew\\s+${cls}\\s*\\([^()]*\\)\\s*\\.\\s*${method}\\s*\\(`, "g"));
+    for (const v of new Set([...blankComments(f.content).matchAll(new RegExp(`\\b${cls}\\s+(\\w+)\\s*[=;]`, "g"))].map((m) => m[1]))) {
+      src = rename(src, new RegExp(`\\b${v}\\s*\\.\\s*${method}\\s*\\(`, "g"));
+    }
+    called ||= src !== f.content;
+    return { ...f, content: src };
+  });
+  return called ? { files: out, name } : undefined;
 }
 
 // The one follow-up message sent to the model when its answer has suite problems.

@@ -10,8 +10,8 @@ import { getJavaClassName } from "./materializer/standardizer.js";
 import type { PO_Index } from "./indexer.js";
 import { buildPageContext } from "./suite/pageContext.js";
 import { suiteMapText, type SuiteMap } from "./suite/suiteMap.js";
-import { splitByScreens, verifySplit, type SrcFile } from "./suite/screenSplit.js";
-import { checkAnswer, type CheckOptions, problemScore, buildFollowUp, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
+import { splitSafely, type SrcFile } from "./suite/screenSplit.js";
+import { checkAnswer, type CheckOptions, problemScore, buildFollowUp, keepNewVersions, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
 import { fixMechanicalJava, declaredClasses } from "./suite/javaFixes.js";
 import type { MaterializeOptions, MaterializeSummary } from "./materializer/types.js";
 import {
@@ -321,7 +321,7 @@ async function generate(
 		record.rawAnswer = answer.raw;
 		data = answer.data;
 		if (cfg.suiteCheck) {
-			data = await suiteCheckAndFollowUp(openai, cfg.OpenAI_model, systemPrompt, userPrompt, answer, wsRoot, sourceText, record, runId, { copies: cfg.sharedComponents });
+			data = await suiteCheckAndFollowUp(openai, cfg.OpenAI_model, systemPrompt, userPrompt, answer, wsRoot, sourceText, record, runId, { copies: cfg.sharedComponents, multi: screenMap?.multi });
 		}
 	} catch (e: any) {
 		record.modelSeconds = Math.round((Date.now() - started) / 1000);
@@ -351,6 +351,7 @@ async function generate(
 		protectedFiles: inputFile ? [inputFile] : [],
 		inputClassName: getJavaClassName(sourceText) ?? testBaseName,
 		poIndex,
+		screenNames: new Set(screenMap?.screens.map((s) => s.name) ?? []),
 	};
 
 	const summary = await materializeGeneratedFiles(data, opts);
@@ -395,6 +396,7 @@ type RunRecord = {
 		followUpRawAnswer?: string;
 		problemsAfter?: string[]; // problems of the corrected answer
 		used: "first" | "followUp";
+		keptVersions?: string[]; // "GeneralPage.clickSave -> clickSave2": the model's version of an existing method got its own name
 		error?: string;
 	};
 	addedImports?: string[];
@@ -404,7 +406,8 @@ type RunRecord = {
 		created: string[];
 		deleted: string[];
 		skipped: string[]; // method + reason
-		undone?: string[]; // tests whose steps would change: nothing was written
+		undone?: string[]; // tests whose steps would change
+		undoneMoves?: string[]; // the moves left out for that reason (the other moves are written)
 	};
 	verdicts?: { test: string; verdict: string; issues: number }[];
 };
@@ -436,6 +439,15 @@ async function suiteCheckAndFollowUp(
 	record.suiteCheck = { problemsBefore: fmt(c1.problems), used: "first" };
 	trace(runId, "suiteCheck", { problems: c1.problems.length });
 	if (!c1.problems.length) {return first.data;}
+	// a better version of an existing method is kept under a new name (no model call)
+	const use = (data: any, k: ReturnType<typeof keepNewVersions>) => {
+		if (!k.renamed.length) {return data;}
+		record.suiteCheck!.keptVersions = k.renamed;
+		trace(runId, "suiteCheck:keptVersions", k.renamed);
+		return { ...data, files: k.files };
+	};
+	const k1 = keepNewVersions(base, sourceText, first.data?.files, c1, opts);
+	if (!k1.check.problems.length) {return use(first.data, k1);}
 
 	const followUp = buildFollowUp(c1.problems, base, classesInProblems(c1.problems, base), wsRoot);
 	const t = Date.now();
@@ -450,10 +462,11 @@ async function suiteCheckAndFollowUp(
 		record.suiteCheck.followUpRawAnswer = second.raw;
 		const c2 = checkAnswer(base, sourceText, second.data?.files, opts);
 		record.suiteCheck.problemsAfter = fmt(c2.problems);
-		trace(runId, "suiteCheck:followUp", { before: problemScore(c1), after: problemScore(c2) });
-		if (problemScore(c2) < problemScore(c1)) {
+		const k2 = keepNewVersions(base, sourceText, second.data?.files, c2, opts);
+		trace(runId, "suiteCheck:followUp", { before: problemScore(k1.check), after: problemScore(k2.check) });
+		if (problemScore(k2.check) < problemScore(k1.check)) {
 			record.suiteCheck.used = "followUp";
-			return second.data;
+			return use(second.data, k2);
 		}
 	} catch (e: any) {
 		record.suiteCheck.followUpSeconds = Math.round((Date.now() - t) / 1000);
@@ -461,7 +474,7 @@ async function suiteCheckAndFollowUp(
 		if (typeof e?.raw === "string") {record.suiteCheck.followUpRawAnswer = e.raw;}
 		trace(runId, "suiteCheck:followUp:error", record.suiteCheck.error);
 	}
-	return first.data;
+	return use(first.data, k1);
 }
 
 // Direction 2: add "import <pages>.<Class>;" for Page Objects that a written test uses but does not import.
@@ -560,7 +573,7 @@ async function fixMechanicalInWrittenFiles(summary: MaterializeSummary, rootsAbs
 }
 
 // Direction 2: move Page Object methods to the class of their screen (screens from the original tests, no model call).
-// Nothing is written when a test would do different steps after the split.
+// A move that would change the steps of a test is left out.
 async function splitPageObjects(
 	wsRoot: string,
 	pagesDirAbs: string,
@@ -592,21 +605,20 @@ async function splitPageObjects(
 		await readAll(testsRootAbs, others, (f) => pageFiles.has(path.resolve(f).toLowerCase()) || path.resolve(f).toLowerCase() === input);
 
 		const names = new Map(map.screens.map((s) => [s.key, s.name]));
-		const res = splitByScreens(pages, others, { screenOf: map.screenOf, names, multi: map.multi });
+		const { res, undone, changedTests } = splitSafely(await loadProject(wsRoot), pages, others, { screenOf: map.screenOf, names, multi: map.multi });
 		const out: NonNullable<RunRecord["split"]> = {
 			moves: res.moves.map((m) => `${m.from}.${m.method} -> ${m.to}${m.merged ? " (merged)" : ""}`),
 			created: res.created,
 			deleted: res.deleted.map((f) => path.relative(wsRoot, f)),
 			skipped: res.skipped.map((x) => `${x.from}.${x.method} -> ${x.to}: ${x.reason}`),
 		};
+		if (undone.length) {
+			out.undone = changedTests;
+			out.undoneMoves = undone.map((m) => `${m.from}.${m.method} -> ${m.to}`);
+			trace(runId, "split:undone", { tests: changedTests, moves: out.undoneMoves });
+		}
 		if (!res.moves.length) {
 			trace(runId, "split", { moves: 0, skipped: res.skipped.length });
-			return out;
-		}
-		const changed = verifySplit(await loadProject(wsRoot), res, others);
-		if (changed.length) {
-			out.undone = changed;
-			trace(runId, "split:undone", changed);
 			return out;
 		}
 		for (const f of res.files) {await fs.writeFile(f.file, f.source, "utf8");}

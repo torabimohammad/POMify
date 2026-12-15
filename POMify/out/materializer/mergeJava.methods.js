@@ -1,6 +1,7 @@
 // src/materializer/mergeJava.methods.ts
 import { parseJavaUnit } from "../parser/javaAst.js";
 import { RE_METHOD_HEADER_BLOCK, RESERVED } from "./mergeJava.constants.js";
+import { onlyMainClass } from "./mergeJava.types.js";
 export function buildExistingMethodSignatures(src) {
     const set = new Set();
     try {
@@ -30,11 +31,11 @@ export function tryGetFirstClassName(src) {
         return null;
     }
 }
-// Extraction methods
+// Extraction methods: only those of the class itself, not of inner or helper classes in the same file
 export function extractMethodBlocksRobust(src, className) {
     const blocks = [];
     RE_METHOD_HEADER_BLOCK.lastIndex = 0;
-    for (const m of src.matchAll(RE_METHOD_HEADER_BLOCK)) {
+    for (const m of onlyMainClass(src, className).matchAll(RE_METHOD_HEADER_BLOCK)) {
         const startIdx = m.index;
         const methodName = (m[1] ?? "").trim();
         if (!methodName || RESERVED.has(methodName))

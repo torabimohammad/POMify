@@ -13,13 +13,15 @@
 //      `categoriesPage.addCategory(..)` with `CategoriesPage categoriesPage = new CategoriesPage(driver);` added
 //      after the declaration of `contentPage`;
 //   5. a class without methods is deleted when no test needs it any more.
-// Safety: methods that call (or are called by) other methods of their class stay; a test whose steps would change
-// is a reason to undo the whole split (verifySplit compares the Direction 1 traces before and after).
+// Safety: methods that call (or are called by) other methods of their class stay, also methods that use an inner class;
+// a move that changes the steps of a test is left out, the other moves stay (splitSafely; verifySplit compares the
+// Direction 1 traces before and after).
 
 import * as path from "path";
 import { blankComments, matchBracket, readClasses, splitTopLevel } from "../intent/javaText.js";
 import { normLocator, Project, traceTestClass, valText, type TestTrace } from "../intent/evaluate.js";
 import { extractMethodBlocksRobust } from "../materializer/mergeJava.methods.js";
+import { mainType, onlyMainClass, readTypes, sideTypes } from "../materializer/mergeJava.types.js";
 import { MENU } from "./suiteMap.js";
 import { addMissingPageImports } from "./suiteCheck.js";
 
@@ -55,6 +57,7 @@ export interface ScreenInfo {
   screenOf: Map<string, string>; // element -> screen key
   names: Map<string, string>; // screen key -> class name
   multi?: Set<string>; // elements used on several screens: they do not decide where a method belongs
+  only?: (move: { from: string; method: string; to: string }) => boolean; // allow only these moves (default: all)
 }
 
 const BY_KIND: Record<string, string> = {
@@ -95,6 +98,7 @@ interface PageInfo {
   fields: Map<string, LocField>;
   otherFields: string[]; // names of non-locator fields (driver, wait, ...)
   methods: MethodInfo[];
+  innerTypes: string[]; // inner and helper classes in the same file
 }
 
 function readPage(f: SrcFile): PageInfo | undefined {
@@ -104,7 +108,7 @@ function readPage(f: SrcFile): PageInfo | undefined {
   if (!cls) {return undefined;}
   const pkg = code.match(/^\s*package\s+([\w.]+)\s*;/m)?.[1] ?? "";
   const fields = new Map<string, LocField>();
-  for (const m of f.source.matchAll(RE_BY_FIELD)) {
+  for (const m of onlyMainClass(f.source, cls.name).matchAll(RE_BY_FIELD)) {
     const loc = locOf(m[2], m[3]);
     if (loc) {fields.set(m[1], { name: m[1], loc, text: m[0] });}
   }
@@ -132,7 +136,9 @@ function readPage(f: SrcFile): PageInfo | undefined {
     for (const x of found.sort((a, b) => a.at - b.at)) {if (!locs.includes(x.loc)) {locs.push(x.loc);}}
     methods.push({ name: b.sig.name, argc: b.sig.paramCount, text: b.text, start, end, body, locs });
   }
-  return { file: f.file, raw: f.source, name: cls.name, pkg, fields, otherFields, methods };
+  const types = readTypes(f.source);
+  const innerTypes = sideTypes(types, mainType(types, cls.name)).map((t) => t.name);
+  return { file: f.file, raw: f.source, name: cls.name, pkg, fields, otherFields, methods, innerTypes };
 }
 
 // Screen of a method: the screen of most of its elements; menu links count only when there is nothing else.
@@ -210,7 +216,7 @@ export function splitByScreens(pagesIn: SrcFile[], others: SrcFile[], screens: S
     for (const m of p.methods) {
       if (!m.key) {continue;}
       const to = target.get(m.key)!;
-      if (to !== p.name) {cands.push({ page: p, m, to, key: m.key });}
+      if (to !== p.name && (screens.only?.({ from: p.name, method: sigOf(m.name, m.argc), to }) ?? true)) {cands.push({ page: p, m, to, key: m.key });}
     }
   }
   const skip = (c: Cand, reason: string) => result.skipped.push({ method: sigOf(c.m.name, c.m.argc), from: c.page.name, to: c.to, reason });
@@ -218,6 +224,11 @@ export function splitByScreens(pagesIn: SrcFile[], others: SrcFile[], screens: S
   const skeletonOf = new Map<string, PageInfo>();
   cands = cands.filter((c) => {
     const t = byName.get(c.to);
+    const inner = c.page.innerTypes.find((n) => new RegExp(`\\b${escapeRe(n)}\\b`).test(blankComments(c.m.text)));
+    if (inner) {
+      skip(c, `uses the inner class ${inner} of ${c.page.name}`);
+      return false;
+    }
     const needs = c.page.otherFields.filter((f) => f !== "driver" && new RegExp(`\\b${escapeRe(f)}\\b`).test(c.m.body));
     if (t && needs.some((f) => !t.otherFields.includes(f))) {
       skip(c, `uses field ${needs.join(", ")} that ${c.to} does not have`);
@@ -327,7 +338,7 @@ export function splitByScreens(pagesIn: SrcFile[], others: SrcFile[], screens: S
     let text = newText.get(to)!;
     const t = byName.get(to)!;
     if (a.fields.length) {text = insertFields(text, t, a.fields.join(""));}
-    text = addImports(insertMethods(text, a.methods), sources.get(to)!);
+    text = addImports(insertMethods(text, to, a.methods), sources.get(to)!);
     newText.set(to, text);
   }
   // new classes
@@ -457,9 +468,9 @@ function insertFields(text: string, t: PageInfo, fields: string): string {
   return text.slice(0, at) + eol + add + text.slice(at);
 }
 
-function insertMethods(text: string, methods: string[]): string {
+function insertMethods(text: string, cls: string, methods: string[]): string {
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  const close = text.lastIndexOf("}");
+  const close = classBodyRange(text, cls)?.close ?? text.lastIndexOf("}");
   let before = text.slice(0, close).replace(/\s*$/, "");
   for (const m of methods) {before += eol + eol + m;}
   return before + eol + text.slice(close);
@@ -493,7 +504,9 @@ function newClass(from: PageInfo, name: string, fields: string, methods: string[
   if (!r) {return "";}
   // skeleton = the source class without its methods and locator fields (keeps package, imports, driver, constructor)
   let skel = from.raw;
-  for (const m of [...from.methods].sort((a, b) => b.start - a.start)) {skel = cutBlock(skel, m.start, m.end);}
+  const types = readTypes(from.raw);
+  const cuts = [...from.methods, ...sideTypes(types, mainType(types, from.name))];
+  for (const m of cuts.sort((a, b) => b.start - a.start)) {skel = cutBlock(skel, m.start, m.end);}
   for (const f of from.fields.values()) {skel = skel.replace(f.text, "");}
   skel = skel
     .replace(new RegExp(`\\bclass\\s+${escapeRe(from.name)}\\b`), `class ${name}`)
@@ -650,4 +663,41 @@ export function verifySplit(before: Project, res: SplitResult, tests: SrcFile[])
     if (a.join("\n") !== b.join("\n")) {changed.push(cls.name);}
   }
   return changed;
+}
+
+export interface SafeSplit {
+  res: SplitResult;
+  undone: SplitMove[]; // moves left out because a test would do other steps
+  changedTests: string[]; // the tests that those moves would change
+}
+
+// Split, but leave out the moves that change a test. Run 09: one broken test undid ALL moves at 14 steps.
+// Normally the first check is fine. If not: add the moves step by step (all moves to one class together, and one by one
+// when such a group changes a test) and keep every move that changes nothing.
+export function splitSafely(before: Project, pages: SrcFile[], others: SrcFile[], screens: ScreenInfo): SafeSplit {
+  const full = splitByScreens(pages, others, screens);
+  const changedTests = full.moves.length ? verifySplit(before, full, others) : [];
+  if (!changedTests.length) {return { res: full, undone: [], changedTests };}
+  const id = (m: { from: string; method: string }) => `${m.from}.${m.method}`;
+  const attempt = (ids: Set<string>) => {
+    const res = splitByScreens(pages, others, { ...screens, only: (m) => ids.has(id(m)) });
+    return !res.moves.length || !verifySplit(before, res, others).length ? res : undefined;
+  };
+  const groups = new Map<string, string[]>();
+  for (const m of full.moves) {(groups.get(m.to) ?? groups.set(m.to, []).get(m.to)!).push(id(m));}
+  let kept = new Set<string>();
+  let best = attempt(kept)!; // no moves
+  const tryAdd = (ids: string[]) => {
+    const next = new Set([...kept, ...ids]);
+    const res = attempt(next);
+    if (!res) {return false;}
+    kept = next;
+    best = res;
+    return true;
+  };
+  for (const ids of groups.values()) {
+    if (!tryAdd(ids) && ids.length > 1) {for (const one of ids) {tryAdd([one]);}}
+  }
+  const done = new Set(best.moves.map(id));
+  return { res: best, undone: full.moves.filter((m) => !done.has(id(m))), changedTests };
 }

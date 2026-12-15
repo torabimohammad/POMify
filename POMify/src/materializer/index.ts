@@ -95,6 +95,46 @@ export function renameJavaClass(content: string, from: string, to: string): stri
         .replace(new RegExp(`(\\b(?:public|protected|private)\\s+)${from}(\\s*\\()`, "g"), `$1${to}$2`);
 }
 
+// A Page Object that looks like an existing one is redirected to it ("UserPage" -> "UsersPage").
+// Run 09: "UsersDetail3Page" was redirected to "UsersDetail2Page" (another screen), and the test still used the old name.
+// So: a class that exists already, or that has the name of a screen of the suite, keeps its name; and when a class is
+// redirected, its new name is used in ALL files of the answer (tests too).
+// Returns: answer file -> path of the existing class.
+function redirectSimilarPages(
+    files: { path?: string; content: string }[],
+    isTest: (content: string, cleanedPath: string) => boolean,
+    opts: MaterializeOptions,
+    threshold: number
+): Map<object, string> {
+    const targets = new Map<object, string>();
+    if (!opts.poIndex) {return targets;}
+    const known = new Set(Object.values(opts.poIndex.classes ?? {}).map((c: any) => c.className || c.fqn));
+    const names = new Map(files.map((f) => [f, typeof f?.content === "string" ? getJavaClassName(f.content) : null]));
+    const inAnswer = new Set(names.values());
+    for (const f of files) {
+        const name = names.get(f);
+        if (!name) {continue;}
+        const cleanedPath = cleanRelativePath(typeof f.path === "string" ? f.path.trim() : "");
+        if (isTest(f.content, cleanedPath) || opts.screenNames?.has(name)) {continue;}
+        const decision = findStandardTarget(cleanedPath, f.content, opts.poIndex, threshold);
+        if (decision.action !== "reuse") {continue;}
+        if (decision.targetClass === name) {
+            targets.set(f, decision.targetPath);
+            continue;
+        }
+        // another class: not when this one exists itself, or when the answer also sends the other one
+        if (known.has(name) || inAnswer.has(decision.targetClass)) {continue;}
+        console.log(`[standard] Reuse ${cleanedPath} -> ${decision.targetPath} (score=${decision.score.toFixed(2)})`);
+        targets.set(f, decision.targetPath);
+        inAnswer.add(decision.targetClass);
+        const re = new RegExp(`\\b${name}\\b`, "g");
+        for (const other of files) {
+            if (typeof other?.content === "string") {other.content = other.content.replace(re, decision.targetClass);}
+        }
+    }
+    return targets;
+}
+
 /** Public API **/
 export async function materializeGeneratedFiles(
     data: any,
@@ -126,6 +166,8 @@ export async function materializeGeneratedFiles(
     const writtenFiles: string[] = [];
     const reports: MergeReport[] = [];
 
+    const redirected = redirectSimilarPages(data.files, classifyIsTest, opts, standardThreshold);
+
     // Process files
     await Promise.all(
         data.files.map(async (f: { path?: string; content: string }) => {
@@ -145,29 +187,10 @@ export async function materializeGeneratedFiles(
             dbg("file:classified:preStandard", { cleanedPath, isTest });
 
             // ONLY for non-tests (pages): try to reuse an existing Page Object class
-            if (!isTest && opts.poIndex) {
-                const decision = findStandardTarget(
-                    cleanedPath,
-                    f.content,
-                    opts.poIndex,
-                    standardThreshold
-                );
-
-                dbg("standard:decision", decision);
-
-                if (decision.action === "reuse") {
-                    console.log(
-                        `[standard] Reuse ${cleanedPath} -> ${decision.targetPath} (score=${decision.score.toFixed(2)})`
-                    );
-
-                    cleanedPath = decision.targetPath;
-
-                    const className = getJavaClassName(f.content);
-                    if (className && className !== decision.targetClass) {
-                        const re = new RegExp(`\\bclass\\s+${className}\\b`);
-                        f.content = f.content.replace(re, `class ${decision.targetClass}`);
-                    }
-                }
+            const reusePath = redirected.get(f);
+            if (reusePath) {
+                dbg("standard:reuse", { from: cleanedPath, to: reusePath });
+                cleanedPath = reusePath;
             }
 
             // Re-evaluate classification after standardized redirection (path may change)

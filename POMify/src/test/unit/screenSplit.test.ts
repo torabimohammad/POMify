@@ -4,7 +4,7 @@ import * as assert from "assert";
 import * as path from "path";
 import { Project } from "../../intent/index.js";
 import { readClasses } from "../../intent/javaText.js";
-import { methodScreen, rewriteCalls, splitByScreens, verifySplit, type ScreenInfo, type SrcFile } from "../../suite/screenSplit.js";
+import { methodScreen, rewriteCalls, splitByScreens, splitSafely, verifySplit, type ScreenInfo, type SrcFile } from "../../suite/screenSplit.js";
 import { MENU } from "../../suite/suiteMap.js";
 
 const PAGES = path.resolve("ws", "src", "test", "java", "pages");
@@ -246,5 +246,68 @@ suite("screen split: one Page Object per screen, without the model", () => {
     const out = rewriteCalls(src, new Map([["UsersPage", new Map([["enterName/2", "AddUserPage"]])]]));
     assert.match(out, /new AddUserPage\(driver\)\.enterName\("a", "b"\)/);
     assert.match(out, /new UsersPage\(driver\)\.openUser\(\)/);
+  });
+
+  test("only the move that changes a test is left out, the other moves stay", () => {
+    // the test calls AddUserPage.getName(), which does not exist; moving getName there would change its steps
+    const old = withMethods(page("UsersPage", "  private final By row = By.id(\"userRow\");\n  private final By link = By.linkText(\"Users\");\n  private final By name = By.id(\"newName\");"), [
+      "  public void openUser() {",
+      "    driver.findElement(row).click();",
+      "  }",
+      "",
+      "  public void goToUsers() {",
+      "    driver.findElement(link).click();",
+      "  }",
+      "",
+      "  public void clickName() {",
+      "    driver.findElement(name).click();",
+      "  }",
+    ].join("\n"));
+    const add = withMethods(page("AddUserPage", "  private final By mail = By.id(\"newMail\");"), [
+      "  public void enterMail(String m) {",
+      "    driver.findElement(mail).sendKeys(m);",
+      "  }",
+    ].join("\n"));
+    const t = test1([
+      "    UsersPage usersPage = new UsersPage(driver);",
+      "    AddUserPage addUserPage = new AddUserPage(driver);",
+      "    usersPage.goToUsers();",
+      "    addUserPage.clickName();",
+      "    addUserPage.enterMail(\"a@b.c\");",
+    ].join("\n"), "import pages.UsersPage;\nimport pages.AddUserPage;");
+    const r = splitSafely(project([old, add, t, base]), [old, add], [t, base], screens);
+    assert.deepStrictEqual(r.changedTests, ["AddUserTestPOMTest"]);
+    assert.deepStrictEqual(r.undone.map((m) => `${m.from}.${m.method}`), ["UsersPage.clickName/0"]);
+    assert.deepStrictEqual(r.res.moves.map((m) => `${m.from}.${m.method} -> ${m.to}`), ["UsersPage.goToUsers/0 -> NavigationMenu"]);
+    assert.deepStrictEqual(verifySplit(project([old, add, t, base]), r.res, [t]), []);
+  });
+
+  test("a method that uses an inner class stays, and a new class does not get a copy of the inner class", () => {
+    const old = withMethods(page("UsersPage", "  private final By row = By.id(\"userRow\");\n  private final By name = By.id(\"newName\");"), [
+      "  public void openUser() {",
+      "    driver.findElement(row).click();",
+      "  }",
+      "",
+      "  public void enterName(String n) {",
+      "    driver.findElement(name).sendKeys(n);",
+      "  }",
+      "",
+      "  public Row readName() {",
+      "    return new Row(driver.findElement(name).getText());",
+      "  }",
+      "",
+      "  public static class Row {",
+      "    private final String text;",
+      "",
+      "    public Row(String text) {",
+      "      this.text = text;",
+      "    }",
+      "  }",
+    ].join("\n"));
+    const res = splitByScreens([old], [], { ...screens, names: new Map(screens.names) });
+    assert.ok(res.skipped.some((s) => s.method === "readName/0" && /inner class Row/.test(s.reason)));
+    const add = res.files.find((f) => f.file.endsWith("AddUserPage.java"))!.source;
+    assert.ok(/enterName/.test(add) && !/Row/.test(add));
+    assert.match(res.files.find((f) => f.file === old.file)!.source, /static class Row/);
   });
 });

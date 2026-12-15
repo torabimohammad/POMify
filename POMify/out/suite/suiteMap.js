@@ -227,9 +227,9 @@ export function formatSuiteMap(map) {
         "tests get ONE common design):",
     ];
     if (map.shared.length) {
-        lines.push("Elements used by many tests (each one must exist only ONCE in the whole suite):");
+        lines.push("Elements used by many tests (each one must exist only ONCE in the whole suite, except where noted):");
         for (const s of map.shared) {
-            lines.push(`  ${s.loc} — ${s.uses.join("/")}, ${s.tests} tests`);
+            lines.push(`  ${s.loc} — ${s.uses.join("/")}, ${s.tests} tests${map.multi.has(s.loc) ? " (on several screens: each of these screens has its own)" : ""}`);
         }
     }
     const shown = map.screens.filter((s) => s.elements.length >= 2 || s.key === MENU).slice(0, MAX_SCREENS);
@@ -252,6 +252,8 @@ export const SHARED_COMPONENT_RULES = [
     `    the component (new ${MENU_CLASS}(driver)) and calls its method. A form that many tests use (e.g. login) is one page.`,
     "  - If an element of SUITE_MAP is already in EXISTING_PAGE_OBJECTS, call the method of that class. Never copy its",
     "    locator into another class. If no class has it yet, create it in the right component or screen class.",
+    "    Exception: an element marked \"on several screens\" (e.g. a Save button). Write it in the class of the screen",
+    "    that the test is on, and do not use the class of another screen for it.",
     "  - POMify moves methods that are in the wrong class to the class of their screen after your answer.",
 ].join("\n");
 // The whole map for one conversion (helper for extension.ts).

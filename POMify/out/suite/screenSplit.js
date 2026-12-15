@@ -13,12 +13,14 @@
 //      `categoriesPage.addCategory(..)` with `CategoriesPage categoriesPage = new CategoriesPage(driver);` added
 //      after the declaration of `contentPage`;
 //   5. a class without methods is deleted when no test needs it any more.
-// Safety: methods that call (or are called by) other methods of their class stay; a test whose steps would change
-// is a reason to undo the whole split (verifySplit compares the Direction 1 traces before and after).
+// Safety: methods that call (or are called by) other methods of their class stay, also methods that use an inner class;
+// a move that changes the steps of a test is left out, the other moves stay (splitSafely; verifySplit compares the
+// Direction 1 traces before and after).
 import * as path from "path";
 import { blankComments, matchBracket, readClasses, splitTopLevel } from "../intent/javaText.js";
 import { normLocator, Project, traceTestClass, valText } from "../intent/evaluate.js";
 import { extractMethodBlocksRobust } from "../materializer/mergeJava.methods.js";
+import { mainType, onlyMainClass, readTypes, sideTypes } from "../materializer/mergeJava.types.js";
 import { MENU } from "./suiteMap.js";
 import { addMissingPageImports } from "./suiteCheck.js";
 const BY_KIND = {
@@ -43,7 +45,7 @@ function readPage(f) {
     }
     const pkg = code.match(/^\s*package\s+([\w.]+)\s*;/m)?.[1] ?? "";
     const fields = new Map();
-    for (const m of f.source.matchAll(RE_BY_FIELD)) {
+    for (const m of onlyMainClass(f.source, cls.name).matchAll(RE_BY_FIELD)) {
         const loc = locOf(m[2], m[3]);
         if (loc) {
             fields.set(m[1], { name: m[1], loc, text: m[0] });
@@ -87,7 +89,9 @@ function readPage(f) {
         }
         methods.push({ name: b.sig.name, argc: b.sig.paramCount, text: b.text, start, end, body, locs });
     }
-    return { file: f.file, raw: f.source, name: cls.name, pkg, fields, otherFields, methods };
+    const types = readTypes(f.source);
+    const innerTypes = sideTypes(types, mainType(types, cls.name)).map((t) => t.name);
+    return { file: f.file, raw: f.source, name: cls.name, pkg, fields, otherFields, methods, innerTypes };
 }
 // Screen of a method: the screen of most of its elements; menu links count only when there is nothing else.
 // Elements that are on several screens (the same Save button id on two forms) do not count.
@@ -183,7 +187,7 @@ export function splitByScreens(pagesIn, others, screens) {
                 continue;
             }
             const to = target.get(m.key);
-            if (to !== p.name) {
+            if (to !== p.name && (screens.only?.({ from: p.name, method: sigOf(m.name, m.argc), to }) ?? true)) {
                 cands.push({ page: p, m, to, key: m.key });
             }
         }
@@ -193,6 +197,11 @@ export function splitByScreens(pagesIn, others, screens) {
     const skeletonOf = new Map();
     cands = cands.filter((c) => {
         const t = byName.get(c.to);
+        const inner = c.page.innerTypes.find((n) => new RegExp(`\\b${escapeRe(n)}\\b`).test(blankComments(c.m.text)));
+        if (inner) {
+            skip(c, `uses the inner class ${inner} of ${c.page.name}`);
+            return false;
+        }
         const needs = c.page.otherFields.filter((f) => f !== "driver" && new RegExp(`\\b${escapeRe(f)}\\b`).test(c.m.body));
         if (t && needs.some((f) => !t.otherFields.includes(f))) {
             skip(c, `uses field ${needs.join(", ")} that ${c.to} does not have`);
@@ -324,7 +333,7 @@ export function splitByScreens(pagesIn, others, screens) {
         if (a.fields.length) {
             text = insertFields(text, t, a.fields.join(""));
         }
-        text = addImports(insertMethods(text, a.methods), sources.get(to));
+        text = addImports(insertMethods(text, to, a.methods), sources.get(to));
         newText.set(to, text);
     }
     // new classes
@@ -484,9 +493,9 @@ function insertFields(text, t, fields) {
     }
     return text.slice(0, at) + eol + add + text.slice(at);
 }
-function insertMethods(text, methods) {
+function insertMethods(text, cls, methods) {
     const eol = text.includes("\r\n") ? "\r\n" : "\n";
-    const close = text.lastIndexOf("}");
+    const close = classBodyRange(text, cls)?.close ?? text.lastIndexOf("}");
     let before = text.slice(0, close).replace(/\s*$/, "");
     for (const m of methods) {
         before += eol + eol + m;
@@ -524,7 +533,9 @@ function newClass(from, name, fields, methods) {
     }
     // skeleton = the source class without its methods and locator fields (keeps package, imports, driver, constructor)
     let skel = from.raw;
-    for (const m of [...from.methods].sort((a, b) => b.start - a.start)) {
+    const types = readTypes(from.raw);
+    const cuts = [...from.methods, ...sideTypes(types, mainType(types, from.name))];
+    for (const m of cuts.sort((a, b) => b.start - a.start)) {
         skel = cutBlock(skel, m.start, m.end);
     }
     for (const f of from.fields.values()) {
@@ -734,5 +745,45 @@ export function verifySplit(before, res, tests) {
         }
     }
     return changed;
+}
+// Split, but leave out the moves that change a test. Run 09: one broken test undid ALL moves at 14 steps.
+// Normally the first check is fine. If not: add the moves step by step (all moves to one class together, and one by one
+// when such a group changes a test) and keep every move that changes nothing.
+export function splitSafely(before, pages, others, screens) {
+    const full = splitByScreens(pages, others, screens);
+    const changedTests = full.moves.length ? verifySplit(before, full, others) : [];
+    if (!changedTests.length) {
+        return { res: full, undone: [], changedTests };
+    }
+    const id = (m) => `${m.from}.${m.method}`;
+    const attempt = (ids) => {
+        const res = splitByScreens(pages, others, { ...screens, only: (m) => ids.has(id(m)) });
+        return !res.moves.length || !verifySplit(before, res, others).length ? res : undefined;
+    };
+    const groups = new Map();
+    for (const m of full.moves) {
+        (groups.get(m.to) ?? groups.set(m.to, []).get(m.to)).push(id(m));
+    }
+    let kept = new Set();
+    let best = attempt(kept); // no moves
+    const tryAdd = (ids) => {
+        const next = new Set([...kept, ...ids]);
+        const res = attempt(next);
+        if (!res) {
+            return false;
+        }
+        kept = next;
+        best = res;
+        return true;
+    };
+    for (const ids of groups.values()) {
+        if (!tryAdd(ids) && ids.length > 1) {
+            for (const one of ids) {
+                tryAdd([one]);
+            }
+        }
+    }
+    const done = new Set(best.moves.map(id));
+    return { res: best, undone: full.moves.filter((m) => !done.has(id(m))), changedTests };
 }
 //# sourceMappingURL=screenSplit.js.map
