@@ -288,8 +288,11 @@ export function checkAnswer(base: Project, originalSource: string, files: Answer
 export function problemScore(c: AnswerCheck): number {
   if (!c.report) {return 1_000;}
   const violations = c.report.issues.filter((i) => i.severity === "violation").length;
-  const copies = c.problems.filter((p) => p.kind === "copied-element").length;
-  return violations * 10 + (c.problems.length - copies) + copies / 10;
+  // A copied element or a conflict alone does not make the test wrong. When a conflict does harm (the old method does other
+  // steps), the check of the merged project already reports it as a wrong or skipped step. Run 10: a harmless conflict (the same
+  // click, written another way) weighed as much as a wrong check, so the wrong first answer won the tie (SeeCategoryArticlesTest).
+  const light = c.problems.filter((p) => p.kind === "copied-element" || p.kind === "conflict").length;
+  return violations * 10 + (c.problems.length - light) + light / 10;
 }
 
 // Number of arguments of the call or declaration whose "(" is at `open`.

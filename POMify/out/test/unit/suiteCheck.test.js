@@ -270,4 +270,13 @@ suite("suite: add missing Page Object imports", () => {
         assert.strictEqual(r.source, "package tests;\n\nimport pages.ContentPage;\npublic class ATest { ContentPage c; }");
     });
 });
+suite("suite check: score of an answer", () => {
+    test("a harmless conflict or copy counts less than a wrong step (run 10, SeeCategoryArticlesTest)", () => {
+        const answer = (...kinds) => ({ report: { issues: [] }, problems: kinds.map((kind) => ({ kind, message: "" })) });
+        assert.ok(problemScore(answer("conflict")) < problemScore(answer("wrong-step")));
+        assert.ok(problemScore(answer("copied-element")) < problemScore(answer("skipped-step")));
+        assert.ok(problemScore(answer("conflict", "conflict")) < problemScore(answer("wrong-reuse")));
+        assert.ok(problemScore(answer("wrong-step", "conflict")) > problemScore(answer("wrong-step")));
+    });
+});
 //# sourceMappingURL=suiteCheck.test.js.map
