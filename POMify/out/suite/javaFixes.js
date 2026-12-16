@@ -125,6 +125,53 @@ export function fixMechanicalJava(source, projectClasses = new Map()) {
     src = insertImports(src, add);
     return { source: src, fixes };
 }
+// The class-level @Order of a test class (its number), and where the class declaration starts (modifiers included).
+function classOrder(source) {
+    const code = blankComments(source).replace(/"(?:[^"\\\n]|\\.)*"/g, (s) => `"${" ".repeat(s.length - 2)}"`);
+    const decl = /^[ \t]*((?:(?:public|final|abstract)\s+)*class\s+\w+)/m.exec(code);
+    if (!decl) {
+        return undefined;
+    }
+    const declaration = decl.index + decl[0].length - decl[1].length;
+    // annotations can also be on the same line as "public class", so look at everything between the imports and "class"
+    const from = Math.max(0, code.lastIndexOf(";", declaration), code.lastIndexOf("}", declaration));
+    const m = /@(?:org\.junit\.jupiter\.api\.)?Order\s*\(\s*([^()]*?)\s*\)/.exec(code.slice(from, declaration));
+    if (!m) {
+        return { declaration };
+    }
+    return { value: m[1], annotation: { start: from + m.index, end: from + m.index + m[0].length }, declaration };
+}
+// Keep the place of the test in the suite: the class-level @Order of the original test (JUnit 5).
+// Runs 04-09: the model dropped it in 1 to 7 of 26 tests. JUnit then runs these tests last, with other data in the app.
+export function keepTestOrder(originalSource, testSource) {
+    const none = { source: testSource, fixes: [] };
+    if (!/@(Test|ParameterizedTest|RepeatedTest)\b/.test(blankComments(testSource))) {
+        return none;
+    }
+    if (!/org\.junit\.jupiter\.api\.(?:Order|\*)\s*;|@org\.junit\.jupiter\.api\.Order\b/.test(blankComments(originalSource))) {
+        return none;
+    }
+    const want = classOrder(originalSource)?.value;
+    const now = classOrder(testSource);
+    if (want === undefined || !/^-?\d+$/.test(want) || !now || now.value === want) {
+        return none;
+    }
+    let src;
+    let fix;
+    if (now.annotation) {
+        src = `${testSource.slice(0, now.annotation.start)}@Order(${want})${testSource.slice(now.annotation.end)}`;
+        fix = `@Order(${now.value}) -> @Order(${want}) (as in the original test)`;
+    }
+    else {
+        const eol = testSource.includes("\r\n") ? "\r\n" : "\n";
+        src = `${testSource.slice(0, now.declaration)}@Order(${want})${eol}${testSource.slice(now.declaration)}`;
+        fix = `added @Order(${want}) from the original test`;
+    }
+    if (!/^\s*import\s+org\.junit\.jupiter\.api\.(?:Order|\*)\s*;/m.test(blankComments(src))) {
+        src = insertImports(src, ["import org.junit.jupiter.api.Order;"]);
+    }
+    return { source: src, fixes: [fix] };
+}
 // Read package + top-level class names of one Java file (for the projectClasses map).
 export function declaredClasses(source) {
     const code = blankComments(source);

@@ -7,7 +7,7 @@ import { readFileSync, readdirSync } from "fs";
 import { fileURLToPath } from "url";
 import { Project } from "../../intent/index.js";
 import { readClasses } from "../../intent/javaText.js";
-import { fixMechanicalJava, declaredClasses } from "../../suite/javaFixes.js";
+import { fixMechanicalJava, declaredClasses, keepTestOrder } from "../../suite/javaFixes.js";
 import { checkAnswer } from "../../suite/suiteCheck.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -202,5 +202,37 @@ suite("waits: Thread.sleep of the original must stay", () => {
   }`));
     assert.deepStrictEqual(c.problems.filter((p) => p.kind === "lost-wait"), []);
     assert.strictEqual(c.report?.counts.generatedWaits, 2);
+  });
+});
+
+suite("mechanical fixes: the test keeps its place in the suite (@Order)", () => {
+  const test1 = (head: string, imports = "import org.junit.jupiter.api.Test;") =>
+    `package tests;\n\n${imports}\n\n${head}public class ATestPOMTest extends BaseTest {\n  @Test\n  public void a() {\n  }\n}\n`;
+  const IMPORTS = "import org.junit.jupiter.api.Order;\nimport org.junit.jupiter.api.Test;";
+  const original = test1("@Order(7)\n", IMPORTS);
+
+  test("a lost @Order is copied from the original test, with its import", () => {
+    const r = keepTestOrder(original, test1(""));
+    assert.match(r.source, /@Order\(7\)\npublic class ATestPOMTest/);
+    assert.strictEqual(r.source.match(/import org\.junit\.jupiter\.api\.Order;/g)!.length, 1);
+    assert.strictEqual(r.fixes.length, 1);
+    assert.deepStrictEqual(keepTestOrder(original, r.source).fixes, []); // stable
+    assert.match(keepTestOrder(ORIGINAL, test1("")).source, /@Order\(8\)/); // a real Bludit test
+  });
+
+  test("a wrong number is corrected; a right one stays", () => {
+    const r = keepTestOrder(original, test1("@Order(1)\n", IMPORTS));
+    assert.match(r.source, /@Order\(7\)\npublic class/);
+    assert.ok(!/@Order\(1\)/.test(r.source));
+    assert.strictEqual(keepTestOrder(original, original).source, original);
+  });
+
+  test("nothing happens for Page Objects, tests without @Order, @Order in a comment, or @Order on a method", () => {
+    const page = "package pages;\n\npublic class APage {\n}\n";
+    assert.strictEqual(keepTestOrder(original, page).source, page);
+    const t = test1("");
+    assert.strictEqual(keepTestOrder(test1("", IMPORTS), t).source, t);
+    assert.strictEqual(keepTestOrder(test1("// @Order(3)\n", IMPORTS), t).source, t);
+    assert.strictEqual(keepTestOrder(test1("", IMPORTS).replace("  @Test", "  @Order(4)\n  @Test"), t).source, t);
   });
 });

@@ -129,7 +129,7 @@
         "gtopom.fixMechanicalJava": {
           "type": "boolean",
           "default": true,
-          "description": "Fix small mechanical Java mistakes in the written files (never the original test): missing Selenium/JUnit imports, old 'new WebDriverWait(driver, 10)' wait code, project classes imported from the wrong package."
+          "description": "Fix small mechanical Java mistakes in the written files (never the original test): missing Selenium/JUnit imports, old 'new WebDriverWait(driver, 10)' wait code, project classes imported from the wrong package, a lost @Order of the test."
         },
         "gtopom.intentCheck": {
           "type": "boolean",

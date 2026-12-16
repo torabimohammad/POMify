@@ -12,7 +12,7 @@ import { buildPageContext } from "./suite/pageContext.js";
 import { suiteMapText, type SuiteMap } from "./suite/suiteMap.js";
 import { splitSafely, type SrcFile } from "./suite/screenSplit.js";
 import { checkAnswer, type CheckOptions, problemScore, buildFollowUp, keepNewVersions, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
-import { fixMechanicalJava, declaredClasses } from "./suite/javaFixes.js";
+import { fixMechanicalJava, keepTestOrder, declaredClasses } from "./suite/javaFixes.js";
 import type { MaterializeOptions, MaterializeSummary } from "./materializer/types.js";
 import {
 	loadProject,
@@ -361,7 +361,7 @@ async function generate(
 		record.addedImports = await addPageImportsToTests(summary, path.join(outAbsPO, ...cfg.basePackagePO.split(".")), inputFile, runId);
 	}
 	if (cfg.fixMechanicalJava) {
-		record.mechanicalFixes = await fixMechanicalInWrittenFiles(summary, [outAbsPO, outAbsTEST], inputFile, runId);
+		record.mechanicalFixes = await fixMechanicalInWrittenFiles(summary, [outAbsPO, outAbsTEST], inputFile, sourceText, runId);
 	}
 
 	if (cfg.splitByScreen && screenMap) {
@@ -522,8 +522,8 @@ async function addPageImportsToTests(summary: MaterializeSummary, pagesDirAbs: s
 }
 
 // Direction 2: fix mechanical Java mistakes (missing library imports, old wait code, wrong package of a project
-// class) in every file this conversion wrote. Never the original test.
-async function fixMechanicalInWrittenFiles(summary: MaterializeSummary, rootsAbs: string[], inputFile: string | undefined, runId: string): Promise<string[]> {
+// class, lost @Order of the test) in every file this conversion wrote. Never the original test.
+async function fixMechanicalInWrittenFiles(summary: MaterializeSummary, rootsAbs: string[], inputFile: string | undefined, sourceText: string, runId: string): Promise<string[]> {
 	const out: string[] = [];
 	try {
 		const classes = new Map<string, Set<string>>();
@@ -559,7 +559,9 @@ async function fixMechanicalInWrittenFiles(summary: MaterializeSummary, rootsAbs
 			} catch {
 				continue;
 			}
-			const res = fixMechanicalJava(text, classes);
+			const ordered = keepTestOrder(sourceText, text);
+			const res = fixMechanicalJava(ordered.source, classes);
+			res.fixes.unshift(...ordered.fixes);
 			if (res.fixes.length) {
 				await fs.writeFile(r.filePath, res.source, "utf8");
 				out.push(...res.fixes.map((f) => `${path.basename(r.filePath)}: ${f}`));

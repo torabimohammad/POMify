@@ -11,7 +11,7 @@ import { buildPageContext } from "./suite/pageContext.js";
 import { suiteMapText } from "./suite/suiteMap.js";
 import { splitSafely } from "./suite/screenSplit.js";
 import { checkAnswer, problemScore, buildFollowUp, keepNewVersions, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
-import { fixMechanicalJava, declaredClasses } from "./suite/javaFixes.js";
+import { fixMechanicalJava, keepTestOrder, declaredClasses } from "./suite/javaFixes.js";
 import { loadProject, extractIntent, buildIntentContract, checkIntent, formatIntentMarkdown, } from "./intent/index.js";
 const SECRET_KEY_OPENAI = "OPENAI_API_KEY"; // Need to generate key from OpenAI Api keys
 // Utility for debug
@@ -311,7 +311,7 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
         record.addedImports = await addPageImportsToTests(summary, path.join(outAbsPO, ...cfg.basePackagePO.split(".")), inputFile, runId);
     }
     if (cfg.fixMechanicalJava) {
-        record.mechanicalFixes = await fixMechanicalInWrittenFiles(summary, [outAbsPO, outAbsTEST], inputFile, runId);
+        record.mechanicalFixes = await fixMechanicalInWrittenFiles(summary, [outAbsPO, outAbsTEST], inputFile, sourceText, runId);
     }
     if (cfg.splitByScreen && screenMap) {
         record.split = await splitPageObjects(wsRoot, path.join(outAbsPO, ...cfg.basePackagePO.split(".")), outAbsTEST, screenMap, inputFile, summary, runId);
@@ -442,8 +442,8 @@ async function addPageImportsToTests(summary, pagesDirAbs, inputFile, runId) {
     return added;
 }
 // Direction 2: fix mechanical Java mistakes (missing library imports, old wait code, wrong package of a project
-// class) in every file this conversion wrote. Never the original test.
-async function fixMechanicalInWrittenFiles(summary, rootsAbs, inputFile, runId) {
+// class, lost @Order of the test) in every file this conversion wrote. Never the original test.
+async function fixMechanicalInWrittenFiles(summary, rootsAbs, inputFile, sourceText, runId) {
     const out = [];
     try {
         const classes = new Map();
@@ -491,7 +491,9 @@ async function fixMechanicalInWrittenFiles(summary, rootsAbs, inputFile, runId) 
             catch {
                 continue;
             }
-            const res = fixMechanicalJava(text, classes);
+            const ordered = keepTestOrder(sourceText, text);
+            const res = fixMechanicalJava(ordered.source, classes);
+            res.fixes.unshift(...ordered.fixes);
             if (res.fixes.length) {
                 await fs.writeFile(r.filePath, res.source, "utf8");
                 out.push(...res.fixes.map((f) => `${path.basename(r.filePath)}: ${f}`));
