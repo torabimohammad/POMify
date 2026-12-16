@@ -216,21 +216,23 @@ export function checkAnswer(base, originalSource, files, opts = {}) {
     const report = checkIntent(project, originalSource, test.content, test.path);
     const problems = [];
     for (const cls of unknownClasses(project, test.content)) {
-        problems.push({ kind: "unknown-class", message: `The test uses class ${cls}, but this class does not exist and is not in your answer. Write it (full Page Object file) or use an existing Page Object.` });
+        problems.push({ kind: "unknown-class", key: `unknown-class:${cls}`, message: `The test uses class ${cls}, but this class does not exist and is not in your answer. Write it (full Page Object file) or use an existing Page Object.` });
     }
     for (const i of report.issues) {
         if (i.code === "unresolved-call") {
             const call = i.message.match(/calls (\S+)\/(\d+)/);
             const what = call ? `${call[1]} (with ${call[2]} parameter${call[2] === "1" ? "" : "s"})` : i.message;
-            problems.push({ kind: "missing-method", message: `The test calls ${what}, but this method does not exist and is not in your answer. Write this method in that Page Object and output the file.` });
+            const [cls, method] = (call?.[1] ?? "").split(".");
+            const argc = Number(call?.[2] ?? -1);
+            problems.push({ kind: "missing-method", key: `missing-method:${call ? `${call[1]}/${call[2]}` : i.message}`, call: call && method ? { cls, method, argc } : undefined, message: `The test calls ${what}, but this method does not exist and is not in your answer. Write this method in that Page Object and output the file.` });
         }
         // waits of the original test that are gone (experiment 06: dropped waits made "preserved" tests fail on the app)
         if (i.code === "lost-wait") {
-            problems.push({ kind: "lost-wait", message: `${i.message} Add Thread.sleep with the same time right after the same step (in the test, or at the end of the Page Object method that does that step).` });
+            problems.push({ kind: "lost-wait", key: "lost-wait", message: `${i.message} Add Thread.sleep with the same time right after the same step (in the test, or at the end of the Page Object method that does that step).` });
         }
         // steps left as direct Selenium calls in the test (experiment 05: AddSiteSocialTest kept 5 such steps)
         if (i.code === "not-refactored" || i.code === "selenium-in-test") {
-            problems.push({ kind: "not-refactored", message: `${i.message} Move these steps into Page Object methods (existing ones that do exactly the same step, or new ones) and call them from the test. The test must not use driver.findElement or By.` });
+            problems.push({ kind: "not-refactored", key: "not-refactored", message: `${i.message} Move these steps into Page Object methods (existing ones that do exactly the same step, or new ones) and call them from the test. The test must not use driver.findElement or By.` });
         }
     }
     for (const s of report.stepMap) {
@@ -241,7 +243,7 @@ export function checkAnswer(base, originalSource, files, opts = {}) {
             if (s.kind === "action" && /^clear /.test(s.original.summary)) {
                 continue;
             }
-            problems.push({ kind: "skipped-step", message: `${s.id} is not done by the new test: ${s.original.summary} (original line ${s.original.line}: ${s.original.text.trim()}). Add it.` });
+            problems.push({ kind: "skipped-step", key: `skipped-step:${s.id}`, step: s.id, message: `${s.id} is not done by the new test: ${s.original.summary} (original line ${s.original.line}: ${s.original.text.trim()}). Add it.` });
             continue;
         }
         // a changed step that comes from an EXISTING method = the method was reused, but it does other steps
@@ -253,6 +255,8 @@ export function checkAnswer(base, originalSource, files, opts = {}) {
             const m = reused[reused.length - 1];
             problems.push({
                 kind: "wrong-reuse",
+                key: `wrong-reuse:${s.id}`,
+                step: s.id,
                 message: `${s.id} must be: ${s.original.summary}. You reused ${m}, but it does: ${s.generated.summary}. This is another element/value. Do not use ${m} for this step: write a NEW method that does exactly the original step.`,
             });
         }
@@ -267,9 +271,25 @@ export function checkAnswer(base, originalSource, files, opts = {}) {
             const why = s.notes.length ? ` Difference: ${s.notes.join("; ")}.` : "";
             problems.push({
                 kind: "wrong-step",
+                key: `wrong-step:${s.id}`,
+                step: s.id,
                 message: `${s.id} must be: ${s.original.summary} (original line ${s.original.line}: ${s.original.text.trim()}). Your answer does${by}: ${s.generated.summary}.${why} Do exactly the original step: the same locator, the same value, the same comparison.`,
             });
         }
+    }
+    // Direction 3: an invented action (not in the original test) was never sent to the model. Run 10: DeletePostTest clicked
+    // the delete button twice and failed on the app. An extra clear() is harmless, extra checks are fine.
+    for (const x of report.extra) {
+        if (x.summary.startsWith("assert") || x.summary.startsWith("clear ")) {
+            continue;
+        }
+        const where = x.via.length ? ` (in ${x.via[x.via.length - 1]})` : "";
+        problems.push({
+            kind: "extra-step",
+            key: `extra-step:${x.summary}`,
+            line: x.line,
+            message: `Your answer does a step that the original test does not do${where}, line ${x.line}: ${x.summary} (${x.text.trim()}). Remove it.`,
+        });
     }
     // A method conflict only matters when the new test uses that method (directly or through another method):
     // otherwise the old version stays, nothing calls the dropped one, and asking the model about it is noise.

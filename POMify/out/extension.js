@@ -10,7 +10,9 @@ import { getJavaClassName } from "./materializer/standardizer.js";
 import { buildPageContext } from "./suite/pageContext.js";
 import { suiteMapText } from "./suite/suiteMap.js";
 import { splitSafely } from "./suite/screenSplit.js";
-import { checkAnswer, problemScore, buildFollowUp, keepNewVersions, classesInProblems, addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
+import { addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
+import { extractJSON } from "./repair/answerJson.js";
+import { formatRepairMarkdown, repairAnswer } from "./repair/repairLoop.js";
 import { fixMechanicalJava, keepTestOrder, declaredClasses } from "./suite/javaFixes.js";
 import { loadProject, extractIntent, buildIntentContract, checkIntent, formatIntentMarkdown, } from "./intent/index.js";
 const SECRET_KEY_OPENAI = "OPENAI_API_KEY"; // Need to generate key from OpenAI Api keys
@@ -87,6 +89,10 @@ function getConfiguration() {
         fixMechanicalJava: cfg.get("gtopom.fixMechanicalJava") ?? true,
         // Direction 2: after writing, move Page Object methods to the class of their screen (no model call)
         splitByScreen: cfg.get("gtopom.splitByScreen") ?? true,
+        // Direction 3: how to repair an answer with problems, and the budget (model calls after the first answer, minutes; 0 = no limit)
+        repairMode: (cfg.get("gtopom.repairMode") === "resend" ? "resend" : "diagnosis"),
+        repairMaxCalls: Math.max(0, Math.floor(Number(cfg.get("gtopom.repairMaxCalls") ?? 2))),
+        repairMaxMinutes: Math.max(0, Number(cfg.get("gtopom.repairMaxMinutes") ?? 30)),
         // local models (Ollama) can need more than the openai SDK default of 10 minutes
         // 0 = no time limit
         requestTimeoutMinutes: Math.max(0, Number(cfg.get("gtopom.requestTimeoutMinutes") ?? 10)),
@@ -106,22 +112,9 @@ function getActivateEditorText() {
     }
     return { text, baseName, filePath: ed.document.uri.fsPath };
 }
-// Extract the json response of the model
-function extractJSON(text) {
-    const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenced && fenced[1]) {
-        text = fenced[1];
-    }
-    const start = text.indexOf("{");
-    const end = text.lastIndexOf("}");
-    if (start === -1 || end <= start) {
-        throw new Error("Model response does not contain a JSON object");
-    }
-    return JSON.parse(text.slice(start, end + 1));
-}
 // Largest timer value Node accepts (about 24 days): used for "no time limit".
 const NO_TIME_LIMIT_MS = 2_147_483_647;
-async function callModel(client, OpenAI_model, messages) {
+async function callModelRaw(client, OpenAI_model, messages) {
     // Streaming: the answer arrives piece by piece. Without it, a slow (local) model
     // sends nothing for minutes and Node's fetch gives up after 5 minutes.
     const stream = await client.responses.create({
@@ -132,18 +125,26 @@ async function callModel(client, OpenAI_model, messages) {
     });
     let text = "";
     let finalText;
+    let usage;
     for await (const event of stream) {
         if (event.type === "response.output_text.delta") {
             text += event.delta;
         }
         else if (event.type === "response.completed") {
             finalText = event.response.output_text;
+            const u = event.response.usage;
+            if (u) {
+                usage = { input: u.input_tokens, output: u.output_tokens };
+            }
         }
         else if (event.type === "response.failed" || event.type === "error") {
             throw new Error(`Model call failed: ${JSON.stringify(event)}`);
         }
     }
-    const raw = finalText || text;
+    return { raw: finalText || text, usage };
+}
+async function callModel(client, OpenAI_model, messages) {
+    const { raw } = await callModelRaw(client, OpenAI_model, messages);
     try {
         return { data: extractJSON(raw), raw };
     }
@@ -265,15 +266,22 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
     const started = Date.now();
     let data;
     try {
-        const answer = await callModel(openai, cfg.OpenAI_model, [
+        const messages = [
             { role: "system", content: systemPrompt },
             { role: "user", content: userPrompt },
-        ]);
-        record.modelSeconds = Math.round((Date.now() - started) / 1000);
-        record.rawAnswer = answer.raw;
-        data = answer.data;
-        if (cfg.suiteCheck) {
-            data = await suiteCheckAndFollowUp(openai, cfg.OpenAI_model, systemPrompt, userPrompt, answer, wsRoot, sourceText, record, runId, { copies: cfg.sharedComponents, multi: screenMap?.multi });
+        ];
+        if (!cfg.suiteCheck) {
+            const answer = await callModel(openai, cfg.OpenAI_model, messages);
+            record.modelSeconds = Math.round((Date.now() - started) / 1000);
+            record.rawAnswer = answer.raw;
+            data = answer.data;
+        }
+        else {
+            const first = await callModelRaw(openai, cfg.OpenAI_model, messages);
+            record.modelSeconds = Math.round((Date.now() - started) / 1000);
+            record.rawAnswer = first.raw;
+            record.firstUsage = first.usage;
+            data = await checkAndRepair(openai, cfg, systemPrompt, userPrompt, first.raw, wsRoot, sourceText, record, runId, screenMap);
         }
     }
     catch (e) {
@@ -321,69 +329,52 @@ async function generate(kind, ctx, sourceText, baseName, inputFile) {
     record.files = (summary.reports ?? []).map((r) => ({ file: path.relative(wsRoot, r.filePath), action: r.action }));
     record.verdicts = intent.map((r) => ({ test: r.generatedTest, verdict: r.verdict, issues: r.issues.length }));
     await saveRunRecord(wsRoot, record);
-    return { summary, intent };
+    return { summary, intent, repair: record.repair };
 }
-// Direction 2, fix 2: check the answer against the suite before writing files; if it has problems,
-// ask the model ONCE to correct them, and keep the better of the two answers.
-async function suiteCheckAndFollowUp(openai, model, systemPrompt, userPrompt, first, wsRoot, sourceText, record, runId, opts = {}) {
+// Direction 2 + 3: check the answer against the suite before writing files, and repair it inside a budget
+// (gtopom.repairMode: "diagnosis" = cause -> evidence -> action, "resend" = send the problems back; see src/repair/).
+// record.suiteCheck keeps the Direction 2 fields, so older analysis tools still work.
+async function checkAndRepair(openai, cfg, systemPrompt, userPrompt, firstRaw, wsRoot, sourceText, record, runId, screenMap) {
     let base;
-    let c1;
     try {
         base = await loadProject(wsRoot);
-        c1 = checkAnswer(base, sourceText, first.data?.files, opts);
     }
     catch (e) {
         trace(runId, "suiteCheck:error", String(e));
-        return first.data;
+        return extractJSON(firstRaw);
     }
-    const fmt = (ps) => ps.map((p) => `${p.kind}: ${p.message}`);
-    record.suiteCheck = { problemsBefore: fmt(c1.problems), used: "first" };
-    trace(runId, "suiteCheck", { problems: c1.problems.length });
-    if (!c1.problems.length) {
-        return first.data;
-    }
-    // a better version of an existing method is kept under a new name (no model call)
-    const use = (data, k) => {
-        if (!k.renamed.length) {
-            return data;
-        }
-        record.suiteCheck.keptVersions = k.renamed;
-        trace(runId, "suiteCheck:keptVersions", k.renamed);
-        return { ...data, files: k.files };
+    const r = await repairAnswer({
+        mode: cfg.repairMode,
+        budget: { maxCalls: cfg.repairMaxCalls, maxMinutes: cfg.repairMaxMinutes },
+        call: (messages) => callModelRaw(openai, cfg.OpenAI_model, messages),
+        base,
+        originalSource: sourceText,
+        systemPrompt,
+        userPrompt,
+        firstRaw,
+        wsRoot,
+        opts: { copies: cfg.sharedComponents, multi: screenMap?.multi },
+        log: (event, data) => trace(runId, event, data),
+    });
+    const rep = r.record;
+    record.repair = rep;
+    const lastRound = r.record.rounds[r.record.rounds.length - 1];
+    record.suiteCheck = {
+        problemsBefore: rep.problemsFirst,
+        used: rep.rounds.some((x) => x.accepted) ? "followUp" : "first",
+        followUpSeconds: rep.rounds.length ? rep.modelSeconds : undefined,
+        problemsAfter: rep.rounds.length ? rep.problemsLeft : undefined,
+        keptVersions: rep.keptVersions,
+        followUpRawAnswer: lastRound?.raw,
+        error: lastRound?.error,
     };
-    const k1 = keepNewVersions(base, sourceText, first.data?.files, c1, opts);
-    if (!k1.check.problems.length) {
-        return use(first.data, k1);
+    trace(runId, "repair", { mode: rep.mode, calls: rep.calls, stop: rep.stopReason, left: rep.problemsLeft.length, local: rep.localFixes });
+    if (!r.data) {
+        const err = new Error(rep.firstError ?? "no usable answer");
+        err.raw = firstRaw;
+        throw err;
     }
-    const followUp = buildFollowUp(c1.problems, base, classesInProblems(c1.problems, base), wsRoot);
-    const t = Date.now();
-    try {
-        const second = await callModel(openai, model, [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-            { role: "assistant", content: first.raw },
-            { role: "user", content: followUp },
-        ]);
-        record.suiteCheck.followUpSeconds = Math.round((Date.now() - t) / 1000);
-        record.suiteCheck.followUpRawAnswer = second.raw;
-        const c2 = checkAnswer(base, sourceText, second.data?.files, opts);
-        record.suiteCheck.problemsAfter = fmt(c2.problems);
-        const k2 = keepNewVersions(base, sourceText, second.data?.files, c2, opts);
-        trace(runId, "suiteCheck:followUp", { before: problemScore(k1.check), after: problemScore(k2.check) });
-        if (problemScore(k2.check) < problemScore(k1.check)) {
-            record.suiteCheck.used = "followUp";
-            return use(second.data, k2);
-        }
-    }
-    catch (e) {
-        record.suiteCheck.followUpSeconds = Math.round((Date.now() - t) / 1000);
-        record.suiteCheck.error = String(e?.message ?? e);
-        if (typeof e?.raw === "string") {
-            record.suiteCheck.followUpRawAnswer = e.raw;
-        }
-        trace(runId, "suiteCheck:followUp:error", record.suiteCheck.error);
-    }
-    return use(first.data, k1);
+    return r.data;
 }
 // Direction 2: add "import <pages>.<Class>;" for Page Objects that a written test uses but does not import.
 async function addPageImportsToTests(summary, pagesDirAbs, inputFile, runId) {
@@ -641,13 +632,13 @@ export function activate(context) {
     context.subscriptions.push(vscode.commands.registerCommand("extension.E2E_to_POM", async () => {
         try {
             const { text, baseName, filePath } = getActivateEditorText();
-            const { summary, intent } = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Creating POM files from E2E..." }, async () => {
+            const { summary, intent, repair } = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Creating POM files from E2E..." }, async () => {
                 return await generate("e2e", context, text, baseName, filePath);
             });
             const wsRoot = getWorkspaceRoot();
             const cfg = getConfiguration();
             await showMaterializeReportUI(wsRoot, cfg, "e2e", baseName, summary, {
-                markdown: intent.map(formatIntentMarkdown).join("\n"),
+                markdown: intent.map(formatIntentMarkdown).join("\n") + formatRepairMarkdown(repair),
                 verdicts: intent.map((r) => r.verdict),
             });
         }

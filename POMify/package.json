@@ -109,7 +109,23 @@
         "gtopom.suiteCheck": {
           "type": "boolean",
           "default": true,
-          "description": "Before writing files, check the model's answer against the existing suite: called methods that do not exist, reused methods that do other steps, skipped steps, new versions of existing methods. If there are problems, ask the model once more (one extra call at most) and keep the better answer."
+          "description": "Before writing files, check the model's answer against the existing suite: called methods that do not exist, reused methods that do other steps, skipped or extra steps, new versions of existing methods. If there are problems, repair the answer inside a budget (see gtopom.repairMode) and keep the best answer."
+        },
+        "gtopom.repairMode": {
+          "type": "string",
+          "enum": ["diagnosis", "resend"],
+          "default": "diagnosis",
+          "description": "How to repair an answer with problems. diagnosis: find the cause of each problem, repair what POMify can repair itself, send the model only the evidence it needs and keep a repair only if it makes the answer better; a problem that comes back is left for a human. resend: send all problems back and ask for the complete answer again (with 1 call this is the Direction 2 follow-up)."
+        },
+        "gtopom.repairMaxCalls": {
+          "type": "number",
+          "default": 2,
+          "description": "Most model calls for repairs after the first answer (0 = no repair)."
+        },
+        "gtopom.repairMaxMinutes": {
+          "type": "number",
+          "default": 30,
+          "description": "Most minutes for repairs of one test (checked before each call; 0 = no limit)."
         },
         "gtopom.addPageObjectImports": {
           "type": "boolean",
