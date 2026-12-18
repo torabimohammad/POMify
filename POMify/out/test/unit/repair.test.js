@@ -193,12 +193,13 @@ suite("repair: the loop", () => {
         assert.match(inp.seen[0][3].content, /step-left-out|is missing/);
         assert.match(inp.seen[0][2].content, /"files"/);
     });
-    test("diagnosis: a problem that comes back is not sent again (stop rule), and a worse answer is not used", async () => {
+    test("diagnosis: a problem still there after 2 tries is not sent again (stop rule), and a worse answer is not used", async () => {
         const worse = answer([testFile("    contentPage.deletePost();")]);
-        const inp = input(answer([testFile(NO_CONTENT_LINK), contentPageFile(GET_PAGES_TEXT)]), [worse]);
+        const inp = input(answer([testFile(NO_CONTENT_LINK), contentPageFile(GET_PAGES_TEXT)]), [worse], { budget: { maxCalls: 5, maxMinutes: 0 } });
         const r = await repairAnswer(inp);
-        assert.strictEqual(r.record.calls, 1);
+        assert.strictEqual(r.record.calls, 2); // run 11: it gave up after 1 try
         assert.strictEqual(r.record.rounds[0].accepted, false);
+        assert.ok(r.record.rounds[1].sent.includes("skipped-step:S5"));
         assert.ok(r.record.stuck.includes("skipped-step:S5"), r.record.stuck.join());
         assert.match(r.record.stopReason, /came back/);
         assert.ok(r.record.left.some((l) => l.route === "stuck"));
@@ -229,6 +230,30 @@ suite("repair: the loop", () => {
         const r = await repairAnswer(input(answer([testFile(GOOD_BODY.replace("clickContentLink()", "clickContent()")), page]), [], { budget: { maxCalls: 0, maxMinutes: 0 } }));
         assert.deepStrictEqual(r.record.localFixes, []);
         assert.ok(r.check?.problems.some((p) => p.kind === "missing-method"));
+    });
+    test("a refused local rename goes to the model (run 11: it was never sent, and the missing method spread)", async () => {
+        const page = contentPageFile(GET_PAGES_TEXT + `\n  public void clickNewContent() { driver.findElement(By.linkText("New content")).click(); }`);
+        const first = answer([testFile(GOOD_BODY.replace("clickContentLink()", "clickContent()")), page]);
+        const inp = input(first, [answer([testFile(GOOD_BODY)])], { budget: { maxCalls: 1, maxMinutes: 0 } });
+        const r = await repairAnswer(inp);
+        assert.deepStrictEqual(r.record.refusedLocalFixes, ["invented-name: clickContent -> clickNewContent"]);
+        assert.strictEqual(r.record.calls, 1);
+        assert.ok(r.record.rounds[0].sent.includes("missing-method:ContentPage.clickContent/0"), r.record.rounds[0].sent.join());
+        assert.match(inp.seen[0][3].content, /ContentPage\.clickContent \(0 parameters\), but nobody wrote this method/);
+        assert.strictEqual(r.record.rounds[0].accepted, true);
+    });
+    test("a missing method and the missing steps at its place are one problem", () => {
+        const files = [testFile(GOOD_BODY.replace("clickContentLink()", "openFirstPost()")), contentPageFile(GET_PAGES_TEXT)];
+        const check = checkAnswer(baseProject(), ORIGINAL, files);
+        const ds = diagnose(new Evidence(baseProject(), files, check, ROOT));
+        const m = ds.find((x) => x.cause === "method-not-written");
+        assert.ok(m, JSON.stringify(ds.map((d) => d.key)));
+        const s = ds.find((x) => x.kind === "skipped-step");
+        assert.strictEqual(s.route, "joined");
+        assert.strictEqual(s.joinedInto, m.key);
+        assert.deepStrictEqual(m.covers, [s.key]);
+        assert.match(m.evidence.join("\n"), /Original test line 18: .*linkText\("Content"\)/);
+        assert.match(m.action, /write openFirstPost in ContentPage so that it does exactly these steps/);
     });
     test("an unreadable first answer gets one 'send valid JSON' call; budget 0 means no call", async () => {
         const good = answer([testFile(GOOD_BODY), contentPageFile(GET_PAGES_TEXT)]);

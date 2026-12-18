@@ -6,8 +6,9 @@
 //                 With 1 call this is exactly the Direction 2 follow-up.
 //   "diagnosis" = cause -> evidence -> action for each problem (see diagnose.ts): local fixes first (no model call),
 //                 then a focused request with only the evidence; the model sends only the files it changes;
-//                 a repair is kept only if it makes the answer better (never worse); a problem that comes back after
-//                 a repair is not sent again ("stuck": a human must look at it); stop when nothing is left to send.
+//                 a repair is kept only if it makes the answer better (never worse); a problem that is still there after
+//                 MAX_TRIES repairs is not sent again ("stuck": a human must look at it); stop when nothing is left to send.
+//                 A local fix that is refused (it brings new problems) goes to the model instead (run 11).
 // Both modes: broken JSON is first repaired without the model (answerJson.ts).
 
 import type { Project } from "../intent/evaluate.js";
@@ -53,6 +54,7 @@ export interface RepairRecord {
   problemsFirst: string[];
   scoreFirst?: number;
   localFixes: string[];
+  refusedLocalFixes?: string[]; // local renames that would bring new problems: sent to the model instead
   rounds: RepairRound[];
   stuck: string[];
   stopReason: string;
@@ -99,6 +101,10 @@ function evaluate(inp: RepairInput, files: AnswerFile[], raw: string): Candidate
 
 // A local fix (no model) must not bring any NEW problem. Rehearsal: the rename clickContent -> clickNewContent (names 80%
 // alike) lowered the score (a missing method + a skipped step became one changed click), but it clicked another link.
+// Run 11: before, a problem was "stuck" after ONE repair that did not fix it; resend often fixed the same kind of problem
+// with its second call. Now a problem is stuck only after it was sent this many times.
+export const MAX_TRIES = 2;
+
 const onlyFewer = (next: Candidate, best: Candidate) => {
   const old = new Set(best.check.problems.map(problemKey));
   return next.check.problems.every((p) => old.has(problemKey(p)));
@@ -207,17 +213,26 @@ export async function repairAnswer(inp: RepairInput): Promise<{ data: any | unde
     last = { raw: inp.firstRaw };
   }
 
-  // local fixes first (diagnosis mode only)
-  if (best && inp.mode === "diagnosis") {
+  // local fixes (diagnosis mode only): first, and again after each accepted repair (it may bring new invented names).
+  // A refused rename is remembered: from then on diagnose() sends that problem to the model (run 11: it stayed "local"
+  // forever, was never sent, and the missing method spread to 7 later tests).
+  const refused = new Set<string>();
+  const localFixes = () => {
+    if (!best || inp.mode !== "diagnosis") {return;}
     const ev = new Evidence(inp.base, best.files, best.check, inp.wsRoot);
-    for (const d of diagnose(ev).filter((x) => x.route === "local" && x.rename)) {
+    for (const d of diagnose(ev, { noRename: refused }).filter((x) => x.route === "local" && x.rename)) {
       const c = evaluate(inp, renameCall(best.files, d.rename!.from, d.rename!.to), best.raw);
       if (isBetter(c, best) && onlyFewer(c, best)) {
         best = { ...c, renamed: [...best.renamed, ...c.renamed] };
         rec.localFixes.push(`${d.cause}: ${d.rename!.from} -> ${d.rename!.to}`);
+      } else {
+        refused.add(d.key);
+        (rec.refusedLocalFixes ??= []).push(`${d.cause}: ${d.rename!.from} -> ${d.rename!.to}`);
       }
     }
-  }
+  };
+  localFixes();
+  const tries = new Map<string, number>();
 
   for (let n = 1; ; n++) {
     if (best && !best.check.problems.length) {rec.stopReason = "no problems"; break;}
@@ -248,9 +263,9 @@ export async function repairAnswer(inp: RepairInput): Promise<{ data: any | unde
       sentKeys = ps.map(problemKey);
     } else {
       const ev = new Evidence(inp.base, best.files, best.check, inp.wsRoot);
-      sent = diagnose(ev).filter((d) => d.route === "model" && !rec.stuck.includes(d.key)).slice(0, 6);
+      sent = diagnose(ev, { noRename: refused }).filter((d) => d.route === "model" && !rec.stuck.includes(d.key)).slice(0, 6);
       if (!sent.length) {rec.stopReason = "only problems left that the model cannot fix or that came back"; break;}
-      sentKeys = sent.map((d) => d.key);
+      sentKeys = sent.flatMap((d) => [d.key, ...(d.covers ?? [])]);
       messages = [
         { role: "system", content: inp.systemPrompt },
         { role: "user", content: inp.userPrompt },
@@ -283,6 +298,7 @@ export async function repairAnswer(inp: RepairInput): Promise<{ data: any | unde
       if (!best || (inp.mode === "resend" ? c.score < best.score : isBetter(c, best))) {
         best = c;
         round.accepted = true;
+        localFixes();
       }
     } catch (e: any) {
       round.seconds = Math.round((now() - t) / 1000);
@@ -293,12 +309,13 @@ export async function repairAnswer(inp: RepairInput): Promise<{ data: any | unde
     rec.modelSeconds += round.seconds;
     log("repair:round", { n, accepted: round.accepted, before: round.scoreBefore, after: round.scoreAfter, error: round.error });
 
-    // stop rule (diagnosis): a problem that is still there after the model answered about it is not sent again
-    // (a broken answer is no answer: then the problem may be sent once more)
+    // stop rule (diagnosis): a problem that is still there after the model answered about it MAX_TRIES times is not
+    // sent again (a broken answer is no answer: it does not count as a try)
     if (inp.mode === "diagnosis" && best && round.scoreAfter !== undefined) {
       const still = new Set(best.check.problems.map(problemKey));
       for (const k of sentKeys) {
-        if (still.has(k) && !rec.stuck.includes(k)) {rec.stuck.push(k);}
+        tries.set(k, (tries.get(k) ?? 0) + 1);
+        if (still.has(k) && tries.get(k)! >= MAX_TRIES && !rec.stuck.includes(k)) {rec.stuck.push(k);}
       }
     }
   }
@@ -308,7 +325,7 @@ export async function repairAnswer(inp: RepairInput): Promise<{ data: any | unde
     rec.scoreFinal = best.score;
     if (best.renamed.length) {rec.keptVersions = best.renamed;}
     const ev = new Evidence(inp.base, best.files, best.check, inp.wsRoot);
-    rec.left = diagnose(ev).map((d) => ({ key: d.key, cause: d.cause, route: rec.stuck.includes(d.key) ? "stuck" : d.route, title: d.title, evidence: d.evidence }));
+    rec.left = diagnose(ev, { noRename: refused }).map((d) => ({ key: d.key, cause: d.cause, route: rec.stuck.includes(d.key) ? "stuck" : d.route, title: d.title, evidence: d.evidence }));
   }
   if (!best) {return { data: undefined, record: rec };}
   // the files as the rest of POMify expects them (the answer object of the model, with the chosen files)

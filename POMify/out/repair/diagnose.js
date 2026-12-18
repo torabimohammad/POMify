@@ -3,6 +3,7 @@
 //   local = POMify repairs it itself (no model call),
 //   model = a short, focused request to the model (only this evidence),
 //   skip  = not worth a model call (design-only problems; method conflicts are handled by keepNewVersions).
+//   joined = part of another diagnosis (a missing step that a missing method should do): sent with that one.
 //
 // Runs 08-10 showed that the one Direction 2 follow-up fixes most problems, but it sends every problem as one line
 // and asks for the complete answer again: the model then breaks parts that were right (14-32 new problems per run).
@@ -111,6 +112,28 @@ export class Evidence {
     line(n) {
         return n && this.testLines[n - 1] !== undefined ? `your test line ${n}: ${this.testLines[n - 1].trim()}` : "";
     }
+    // Test lines of the nearest kept steps before and after `id` (where a missing step belongs in the new test).
+    keptAround(id) {
+        const map = this.check.report?.stepMap ?? [];
+        const i = map.findIndex((s) => s.id === id);
+        let before = 0;
+        let after = Infinity;
+        for (let j = i - 1; j >= 0; j--) {
+            const n = map[j].status === "kept" ? this.testLineOf(map[j]) : undefined;
+            if (n) {
+                before = n;
+                break;
+            }
+        }
+        for (let j = i + 1; i >= 0 && j < map.length; j++) {
+            const n = map[j].status === "kept" ? this.testLineOf(map[j]) : undefined;
+            if (n) {
+                after = n;
+                break;
+            }
+        }
+        return { before, after };
+    }
     // The nearest kept step before `id`, and where the new test does it: "put the missing step after this line".
     anchorBefore(id) {
         const map = this.check.report?.stepMap ?? [];
@@ -126,8 +149,10 @@ export class Evidence {
 }
 const orig = (s) => `Original test line ${s.original.line}: ${s.original.text.trim()}   (${s.id}: ${s.original.summary})`;
 // One diagnosis per problem of the answer.
-export function diagnose(ev) {
+// opts.noRename: keys of invented names whose local rename was refused (it made other things worse): the model must fix them.
+export function diagnose(ev, opts = {}) {
     const out = [];
+    const callLines = new Map(); // method-not-written -> test lines that call it
     const seen = new Set();
     const listed = new Set(); // classes whose method list was already shown
     for (const p of ev.check.problems) {
@@ -154,7 +179,7 @@ export function diagnose(ev) {
                         .filter((x) => x.sim >= 0.8)
                         .sort((a, b) => b.sim - a.sim) ?? []
                     : [];
-                if (call && similar.length && (similar.length === 1 || similar[0].sim > similar[1].sim)) {
+                if (call && similar.length && (similar.length === 1 || similar[0].sim > similar[1].sim) && !opts.noRename?.has(d.key)) {
                     d.cause = "invented-name";
                     d.route = "local";
                     d.rename = { from: call.method, to: similar[0].name };
@@ -164,10 +189,11 @@ export function diagnose(ev) {
                 }
                 d.cause = "method-not-written";
                 d.title = call ? `The test calls ${call.cls}.${call.method} (${call.argc} parameter${call.argc === 1 ? "" : "s"}), but nobody wrote this method.` : p.message;
-                const i = call ? ev.testLines.findIndex((l) => new RegExp(`\\.\\s*${call.method}\\s*\\(`).test(l)) : -1;
-                if (i >= 0) {
-                    d.evidence.push(`It is called at ${ev.line(i + 1)}`);
+                const calls = call ? ev.testLines.flatMap((l, k) => (new RegExp(`\\.\\s*${call.method}\\s*\\(`).test(l) ? [k + 1] : [])) : [];
+                if (calls.length) {
+                    d.evidence.push(`It is called at ${calls.map((n) => ev.line(n)).join(" and at ")}`);
                 }
+                callLines.set(d, calls);
                 if (call && !listed.has(call.cls)) {
                     listed.add(call.cls);
                     const known = ev.methodsOf(call.cls);
@@ -265,7 +291,50 @@ export function diagnose(ev) {
         }
         out.push(d);
     }
+    joinMissingSteps(ev, out, callLines);
     return out;
+}
+// Run 11 (AssignCategory): the test called NavigationMenu.clickContent(), which nobody wrote, exactly where the original
+// test clicks "Content" and opens the first post (S5, S6). These are ONE cause: the missing method should do the missing
+// steps. Sent as separate problems, the model added other code and the method stayed missing. So: a missing step whose
+// place in the new test (between the kept steps around it) holds a call of a missing method is joined into that method.
+function joinMissingSteps(ev, out, callLines) {
+    for (const [m, lines] of callLines) {
+        if (!lines.length || m.route !== "model") {
+            continue;
+        }
+        const byCall = new Map(); // call line -> the missing steps at its place
+        for (const d of out) {
+            if (d.cause !== "step-left-out" || d.route !== "model") {
+                continue;
+            }
+            const s = ev.step(d.key.startsWith("skipped-step:") ? d.key.slice("skipped-step:".length) : undefined);
+            if (!s) {
+                continue;
+            }
+            const { before, after } = ev.keptAround(s.id);
+            const at = lines.find((n) => n > before && n < after);
+            if (at === undefined) {
+                continue;
+            }
+            d.route = "joined";
+            d.joinedInto = m.key;
+            (m.covers ??= []).push(d.key);
+            byCall.set(at, [...(byCall.get(at) ?? []), s]);
+        }
+        if (!byCall.size) {
+            continue;
+        }
+        const call = m.title.match(/calls (\w+)\.(\w+)/);
+        for (const [at, steps] of byCall) {
+            m.evidence.push(`At ${ev.line(at)} the original test does these steps, and your answer does not do them anywhere:`, ...steps.map((s) => `  ${orig(s)}`));
+        }
+        const one = [...byCall.values()].map((ss) => ss.map((s) => s.original.summary).join(" | "));
+        const same = one.every((x) => x === one[0]);
+        m.action = call
+            ? `write ${call[2]} in ${call[1]} so that ${byCall.size > 1 && same ? "ONE call does exactly the steps of one place" : "it does exactly these steps"} (the same locators and values, in this order), and send the complete ${call[1]} file.`
+            : "write the method so that it does exactly these steps.";
+    }
 }
 // The focused repair request (diagnosis mode).
 export function buildRepairMessage(ds, testText) {
