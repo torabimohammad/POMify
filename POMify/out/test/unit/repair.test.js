@@ -7,7 +7,7 @@ import { readFileSync, readdirSync } from "fs";
 import { fileURLToPath } from "url";
 import { Project } from "../../intent/index.js";
 import { readClasses } from "../../intent/javaText.js";
-import { checkAnswer } from "../../suite/suiteCheck.js";
+import { checkAnswer, keepNewFields } from "../../suite/suiteCheck.js";
 import { parseAnswer, repairJsonText } from "../../repair/answerJson.js";
 import { diagnose, Evidence, nameSimilarity, buildRepairMessage } from "../../repair/diagnose.js";
 import { formatRepairMarkdown, mergeAnswerFiles, keepLeftOutMembers, repairAnswer } from "../../repair/repairLoop.js";
@@ -162,6 +162,34 @@ suite("repair: diagnosis", () => {
         }
     });
 });
+suite("repair: a field name that already exists with another locator", () => {
+    const page = (cls) => readClasses(`package pages;
+public class P {
+  private final By row = By.xpath("//tr[1]");
+${cls}
+}`, "P.java");
+    const base = new Project();
+    base.add(page("  public void clickRow() { driver.findElement(row).click(); }"));
+    const mine = (methods) => [{ path: "src/test/java/pages/P.java", content: `package pages;
+public class P {
+  private final By row = By.xpath("//tr[3]");
+${methods}
+}` }];
+    test("new methods use the new locator under a new name; unchanged methods keep the old one", () => {
+        const r = keepNewFields(base, mine(`  public void clickRow() { driver.findElement(row).click(); }
+  public void clickThirdRow() { log("row"); driver.findElement(this.row).click(); }`));
+        assert.deepStrictEqual(r.renamed, ["P.row -> row2"]);
+        const src = r.files[0].content;
+        assert.match(src, /By row = By\.xpath\("\/\/tr\[1\]"\);\n {2}private final By row2 = By\.xpath\("\/\/tr\[3\]"\);/);
+        assert.match(src, /void clickRow\(\) \{ driver\.findElement\(row\)/);
+        assert.match(src, /void clickThirdRow\(\) \{ log\("row"\); driver\.findElement\(this\.row2\)/);
+        assert.deepStrictEqual(keepNewFields(base, r.files).renamed, []); // doing it again changes nothing
+    });
+    test("nothing happens when no new method uses it, or the locator is the same", () => {
+        const same = mine("  public void clickRow() { driver.findElement(row).click(); }");
+        assert.strictEqual(keepNewFields(base, same).files[0], same[0]);
+    });
+});
 suite("repair: merging a partial answer", () => {
     test("the test is replaced; a Page Object keeps the methods, fields and imports the model left out", () => {
         const prev = [testFile(NO_CONTENT_LINK), contentPageFile(GET_PAGES_TEXT + "\n  private final By x = By.id(\"x\");\n  public void clickX() {\n    driver.findElement(x).click();\n  }")];
@@ -253,7 +281,45 @@ suite("repair: the loop", () => {
         assert.strictEqual(s.joinedInto, m.key);
         assert.deepStrictEqual(m.covers, [s.key]);
         assert.match(m.evidence.join("\n"), /Original test line 18: .*linkText\("Content"\)/);
-        assert.match(m.action, /write openFirstPost in ContentPage so that it does exactly these steps/);
+        // run 13: never ask for one method that does all the missing steps (clickUsers = 3 steps spread to 4 later tests)
+        assert.match(m.action, /write openFirstPost in ContentPage\. Each method does ONLY the one step its name says/);
+    });
+    test("a method that does a wanted step and more: the advice keeps the wanted step (run 13: 'remove the call' lost it)", () => {
+        const page = contentPageFile(GET_PAGES_TEXT + `\n  public void openContent() { driver.findElement(By.linkText("Content")).click(); driver.findElement(By.id("a")).click(); driver.findElement(By.id("b")).click(); }`);
+        const files = [testFile(GOOD_BODY.replace("clickContentLink()", "openContent()")), page];
+        const ds = diagnose(new Evidence(baseProject(), files, checkAnswer(baseProject(), ORIGINAL, files), ROOT));
+        const d = ds.filter((x) => x.cause === "method-does-too-much");
+        assert.strictEqual(d.length, 2);
+        assert.strictEqual(d[0].route, "local"); // clickContentLink() is in the same class: POMify changes the call
+        assert.deepStrictEqual(d[0].swap, { line: 12, from: "openContent", to: "clickContentLink" });
+        assert.strictEqual(d[1].route, "joined");
+        const text = d[0].evidence.join("\n");
+        assert.match(text, /Needed here: S5: click linkText:Content/);
+        assert.match(text, /NOT in the original test here: click id:a[\s\S]*NOT in the original test here: click id:b/);
+        assert.match(d[0].action, /call ContentPage\.clickContentLink\(\) at this line instead/);
+    });
+    test("a call of a method that does too much is changed to the right method without the model", async () => {
+        const page = contentPageFile(GET_PAGES_TEXT + `\n  public void openContent() { driver.findElement(By.linkText("Content")).click(); driver.findElement(By.id("a")).click(); }`);
+        const r = await repairAnswer(input(answer([testFile(GOOD_BODY.replace("clickContentLink()", "openContent()")), page]), []));
+        assert.strictEqual(r.record.calls, 0);
+        assert.deepStrictEqual(r.record.localFixes, ["method-does-too-much: openContent -> clickContentLink"]);
+        assert.deepStrictEqual(r.check?.problems, []);
+    });
+    test("a call that does only invented steps is removed without the model", async () => {
+        const body = GOOD_BODY.replace("contentPage.deletePost();", "contentPage.deletePost();\n    contentPage.clickOptionsSidebar();");
+        const r = await repairAnswer(input(answer([testFile(body), contentPageFile(GET_PAGES_TEXT)]), []));
+        assert.strictEqual(r.record.calls, 0);
+        assert.deepStrictEqual(r.record.localFixes, ["invented-step: removed click id:jsoptionsSidebar"]);
+        assert.deepStrictEqual(r.check?.problems, []);
+        assert.ok(!r.data.files[0].content.includes("clickOptionsSidebar"));
+        assert.ok(r.data.files[0].content.includes("deletePost();"));
+    });
+    test("after a refused repair the next request says why it was not used", async () => {
+        const worse = answer([testFile("    contentPage.deletePost();")]);
+        const inp = input(answer([testFile(NO_CONTENT_LINK), contentPageFile(GET_PAGES_TEXT)]), [worse]);
+        await repairAnswer(inp);
+        assert.doesNotMatch(inp.seen[0][3].content, /was NOT used/);
+        assert.match(inp.seen[1][3].content, /last repair was NOT used[\s\S]*C1 is not done/);
     });
     test("an unreadable first answer gets one 'send valid JSON' call; budget 0 means no call", async () => {
         const good = answer([testFile(GOOD_BODY), contentPageFile(GET_PAGES_TEXT)]);

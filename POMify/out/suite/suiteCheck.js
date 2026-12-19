@@ -354,6 +354,69 @@ export function keepNewVersions(base, originalSource, files, check, opts = {}) {
     }
     return best;
 }
+// The model sends a field that already exists, with another locator (contentRowLocator = row 3, but the project has row 1).
+// The merge keeps the old value, so a NEW method that uses this field clicks the wrong element, although the model wrote it
+// right (run 13: DeletePost, SetStickyPost). Here the new value gets its own field name, used by the methods that are new or
+// changed in this answer. Methods that are the same as in the project keep the old field.
+export function keepNewFields(base, files) {
+    const renamed = [];
+    const out = (Array.isArray(files) ? files : []).map((f) => {
+        if (typeof f?.content !== "string" || !/\.java$/i.test(f.path ?? "") || isTestSource(f.content)) {
+            return f;
+        }
+        let src = f.content;
+        try {
+            for (const mine of readClasses(f.content, f.path)) {
+                const old = base.get(mine.name);
+                for (const x of old ? mine.fields : []) {
+                    const o = old.fields.find((y) => y.name === x.name);
+                    if (!o?.initializer || !x.initializer || norm(o.initializer) === norm(x.initializer)) {
+                        continue;
+                    }
+                    const now = readClasses(src, f.path).find((c) => c.name === mine.name); // offsets of the current text
+                    const word = new RegExp(`(?<![\\w.])(this\\s*\\.\\s*)?${x.name}\\b(?!\\s*\\()`, "g");
+                    const users = now.methods.filter((m) => !m.isConstructor && !m.params.includes(x.name) && hits(m.body, word).length
+                        && !old.methods.some((p) => p.name === m.name && p.params.length === m.params.length && norm(p.body) === norm(m.body)));
+                    if (!users.length) {
+                        continue;
+                    }
+                    let name = "";
+                    let there = false; // an earlier answer already has this field under the new name
+                    for (let i = 2; !name; i++) {
+                        const n = `${x.name}${i}`;
+                        const same = [...now.fields, ...old.fields].filter((y) => y.name === n);
+                        if (!same.length || same.every((y) => norm(y.initializer ?? "") === norm(x.initializer))) {
+                            name = n;
+                            there = now.fields.some((y) => y.name === n);
+                        }
+                    }
+                    const decl = blankComments(src).match(new RegExp(`([ \\t]*)([^;{}\\n]*\\b)${x.name}\\s*=([^;]*);`));
+                    if (!decl) {
+                        continue;
+                    }
+                    // the old name keeps the old value (methods that did not change still use it); the new name gets the new value
+                    const line = (n, value) => `${decl[1]}${decl[2]}${n} = ${value.trim()};`;
+                    const edits = users.flatMap((m) => hits(m.body, word).map((h) => ({ at: m.bodyOffset + h, len: x.name.length, text: name })));
+                    edits.push({ at: decl.index, len: decl[0].length, text: line(x.name, o.initializer) + (there ? "" : `\n${line(name, x.initializer)}`) });
+                    for (const e of edits.sort((p, q) => q.at - p.at)) {
+                        src = src.slice(0, e.at) + e.text + src.slice(e.at + e.len);
+                    }
+                    renamed.push(`${mine.name}.${x.name} -> ${name}`);
+                }
+            }
+        }
+        catch {
+            return f;
+        }
+        return src === f.content ? f : { ...f, content: src };
+    });
+    return { files: out, renamed };
+}
+// Places of a field name in a method body, not inside strings (position of the name itself, after an optional "this.").
+function hits(body, word) {
+    const code = blankComments(body).replace(/"(?:[^"\\\n]|\\.)*"/g, (s) => " ".repeat(s.length));
+    return [...code.matchAll(word)].map((m) => m.index + (m[1]?.length ?? 0));
+}
 // Steps and checks of the original test that the new test does not do exactly, and steps it does too much.
 const wrongSteps = (c) => (c.report ? c.report.stepMap.filter((s) => s.status !== "kept").length + c.report.extra.length : Infinity);
 function renameNewVersion(base, files, cls, method) {

@@ -150,9 +150,10 @@ export class Evidence {
 const orig = (s) => `Original test line ${s.original.line}: ${s.original.text.trim()}   (${s.id}: ${s.original.summary})`;
 // One diagnosis per problem of the answer.
 // opts.noRename: keys of invented names whose local rename was refused (it made other things worse): the model must fix them.
+// opts.noDrop: extra steps whose local removal was refused.
 export function diagnose(ev, opts = {}) {
     const out = [];
-    const callLines = new Map(); // method-not-written -> test lines that call it
+    const callLines = new Map(); // code that is not written yet -> test lines that call it
     const seen = new Set();
     const listed = new Set(); // classes whose method list was already shown
     for (const p of ev.check.problems) {
@@ -208,6 +209,13 @@ export function diagnose(ev, opts = {}) {
                 d.cause = "class-not-written";
                 d.title = p.message.split(".")[0] + ".";
                 d.action = "send the complete file of this class, or use an existing Page Object.";
+                {
+                    const lines = linesUsing(ev, d.key.slice("unknown-class:".length));
+                    if (lines.length) {
+                        d.evidence.push("The test calls these methods of it:", ...lines.map((n) => `  ${ev.line(n)}`));
+                    }
+                    callLines.set(d, lines);
+                }
                 break;
             case "skipped-step":
                 d.cause = "step-left-out";
@@ -254,10 +262,7 @@ export function diagnose(ev, opts = {}) {
                 break;
             }
             case "extra-step":
-                d.cause = "invented-step";
-                d.title = "The answer does a step that the original test does not do.";
-                d.evidence.push(p.message.replace(/ Remove it\.$/, ""));
-                d.action = "remove this step (or the call that does it). Do not add steps that are not in the original test.";
+                extraStep(ev, d, p, opts.noDrop);
                 break;
             case "lost-wait": {
                 d.cause = "wait-dropped";
@@ -292,14 +297,87 @@ export function diagnose(ev, opts = {}) {
         out.push(d);
     }
     joinMissingSteps(ev, out, callLines);
+    joinExtraSteps(out);
     return out;
+}
+// Lines of the test that call a method on a variable of this class.
+function linesUsing(ev, cls) {
+    const code = blankComments(ev.testText);
+    const vars = [...code.matchAll(new RegExp(`\\b${cls}\\s+(\\w+)\\s*[=;]`, "g"))].map((m) => m[1]);
+    return code.split(/\r?\n/).flatMap((l, i) => (vars.some((v) => new RegExp(`\\b${v}\\s*\\.\\s*\\w+\\s*\\(`).test(l)) ? [i + 1] : []));
+}
+// A step too much. Two different causes (run 13):
+//  - the called method does a wanted step AND more (clickUsers = Users + first user + Social tab). "Remove the call" was
+//    the wrong advice: the model deleted the call, the wanted step was lost, and the repair was refused (6 of 13 second calls).
+//  - the call does nothing the original test does: POMify can remove that line itself.
+function extraStep(ev, d, p, noDrop) {
+    const x = ev.check.report?.extra.find((e) => e.line === p.line && d.key === `extra-step:${e.summary}`);
+    const what = p.message.replace(/ Remove it\.$/, "");
+    d.cause = "invented-step";
+    d.title = "The answer does a step that the original test does not do.";
+    d.evidence.push(what);
+    d.action = "remove this step (or the call that does it). Do not add steps that are not in the original test.";
+    if (!x || !x.via.length || x.cls !== ev.check.testClass) {
+        return;
+    }
+    const method = x.via[0];
+    const wanted = (ev.check.report?.stepMap ?? []).filter((s) => s.generated?.line === x.line && s.generated.cls === x.cls && s.generated.via[0] === method);
+    if (!wanted.length) {
+        const line = blankComments(ev.testText).split(/\r?\n/)[x.line - 1] ?? "";
+        if (/^\s*\w+\s*\.\s*\w+\s*\(.*\)\s*;\s*$/.test(line) && !noDrop?.has(d.key)) {
+            d.route = "local";
+            d.dropLine = x.line;
+        }
+        return;
+    }
+    d.cause = "method-does-too-much";
+    d.title = `${method} does more than this test needs (${ev.line(x.line)}).`;
+    const own = ev.methodsOf(method.split(".")[0]).find((m) => m.includes(` ${method.split(".")[1]}(`) || m.includes(`.${method.split(".")[1]}(`));
+    d.evidence = [
+        ...(own ? [own] : []),
+        ...wanted.map((s) => `Needed here: ${s.id}: ${s.original.summary}`),
+        `NOT in the original test here: ${x.summary}`,
+    ];
+    const ready = wanted.length === 1 ? ev.candidatesFor(wanted[0].original.summary) : [];
+    // the right method is in the same class, with no values to pass: POMify can change the call itself
+    const [cls, from] = method.split(".");
+    const to = ready.find((r) => r.startsWith(`${cls}.`) && r.endsWith("()"))?.slice(cls.length + 1, -2);
+    if (to && !noDrop?.has(d.key)) {
+        d.route = "local";
+        d.swap = { line: x.line, from, to };
+    }
+    d.action = ready.length
+        ? `call ${ready[0]} at this line instead; it does exactly the needed step.`
+        : `do not just delete the call: ${wanted.map((s) => s.id).join(", ")} would be lost. Write a NEW method with a new name that does ONLY ${wanted.map((s) => s.id).join(", ")}, and call it at this line instead.`;
+}
+// Several extra steps of the same call are one problem.
+function joinExtraSteps(out) {
+    const first = new Map();
+    for (const d of out) {
+        if (d.cause !== "method-does-too-much") {
+            continue;
+        }
+        const f = first.get(d.title);
+        if (!f) {
+            first.set(d.title, d);
+            continue;
+        }
+        f.evidence.push(d.evidence[d.evidence.length - 1]);
+        (f.covers ??= []).push(d.key);
+        d.route = "joined";
+        d.joinedInto = f.key;
+    }
 }
 // Run 11 (AssignCategory): the test called NavigationMenu.clickContent(), which nobody wrote, exactly where the original
 // test clicks "Content" and opens the first post (S5, S6). These are ONE cause: the missing method should do the missing
 // steps. Sent as separate problems, the model added other code and the method stayed missing. So: a missing step whose
 // place in the new test (between the kept steps around it) holds a call of a missing method is joined into that method.
+// Run 13 (AddSocials): the first version said "write clickUsers so that it does exactly these [8] steps". The model made one
+// method that clicks Users, the first user and the Social tab, and 4 later tests got its extra steps. So now: show the
+// missing steps, but every method does only its own step.
 function joinMissingSteps(ev, out, callLines) {
-    for (const [m, lines] of callLines) {
+    // the first missing call gets the steps of its place
+    for (const [m, lines] of [...callLines].sort((a, b) => (a[1][0] ?? Infinity) - (b[1][0] ?? Infinity))) {
         if (!lines.length || m.route !== "model") {
             continue;
         }
@@ -325,19 +403,17 @@ function joinMissingSteps(ev, out, callLines) {
         if (!byCall.size) {
             continue;
         }
-        const call = m.title.match(/calls (\w+)\.(\w+)/);
         for (const [at, steps] of byCall) {
-            m.evidence.push(`At ${ev.line(at)} the original test does these steps, and your answer does not do them anywhere:`, ...steps.map((s) => `  ${orig(s)}`));
+            m.evidence.push(`From ${ev.line(at)} on, the original test does these steps, and your answer does not do them yet:`, ...steps.map((s) => `  ${orig(s)}`));
         }
-        const one = [...byCall.values()].map((ss) => ss.map((s) => s.original.summary).join(" | "));
-        const same = one.every((x) => x === one[0]);
-        m.action = call
-            ? `write ${call[2]} in ${call[1]} so that ${byCall.size > 1 && same ? "ONE call does exactly the steps of one place" : "it does exactly these steps"} (the same locators and values, in this order), and send the complete ${call[1]} file.`
-            : "write the method so that it does exactly these steps.";
+        const call = m.title.match(/calls (\w+)\.(\w+)/);
+        m.action = `${call ? `write ${call[2]} in ${call[1]}` : "write this class"}. Each method does ONLY the one step its name says, with the same locator and value as the original.`
+            + " If one of these steps has no method and no call yet, add a method for it in the Page Object of its screen, and call it in the test at the right place."
+            + ` Send every file you change${call ? "" : " and the new class"}.`;
     }
 }
 // The focused repair request (diagnosis mode).
-export function buildRepairMessage(ds, testText) {
+export function buildRepairMessage(ds, testText, notUsed = []) {
     const lines = [
         "Your answer was checked against the original test and the project. Most of it is right: keep it.",
         "Repair ONLY the problems below. For each one you get the cause, the evidence and what to do.",
@@ -350,6 +426,10 @@ export function buildRepairMessage(ds, testText) {
         }
         lines.push(`   What to do: ${d.action}`, "");
     });
+    // run 13: after a refused repair the same request was sent again, and the model gave the same bad answer again
+    if (notUsed.length) {
+        lines.push("Your last repair was NOT used, because it brought these new problems. Do not make them again:", ...notUsed.map((m) => `- ${m}`), "");
+    }
     if (testText) {
         lines.push("Your current test, with line numbers:");
         testText.split(/\r?\n/).forEach((l, i) => lines.push(`${String(i + 1).padStart(3)}| ${l}`));

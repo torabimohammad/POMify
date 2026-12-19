@@ -11,21 +11,23 @@
 //                 A local fix that is refused (it brings new problems) goes to the model instead (run 11).
 // Both modes: broken JSON is first repaired without the model (answerJson.ts).
 import { blankComments, readClasses } from "../intent/javaText.js";
-import { buildFollowUp, checkAnswer, classesInProblems, keepNewVersions, problemScore, } from "../suite/suiteCheck.js";
+import { buildFollowUp, checkAnswer, classesInProblems, keepNewFields, keepNewVersions, problemScore, } from "../suite/suiteCheck.js";
 import { parseAnswer } from "./answerJson.js";
 import { answerTest, buildRepairMessage, diagnose, Evidence, problemKey } from "./diagnose.js";
 const fmt = (c) => c.problems.map((p) => `${p.kind}: ${p.message}`);
 const violations = (c) => (c.report ? c.report.issues.filter((i) => i.severity === "violation").length : Infinity);
 function evaluate(inp, files, raw) {
+    const own = keepNewFields(inp.base, files);
+    files = own.files;
     const before = checkAnswer(inp.base, inp.originalSource, files, inp.opts);
     const k = keepNewVersions(inp.base, inp.originalSource, files, before, inp.opts);
-    return { files: k.files, raw, check: k.check, checkBefore: before, renamed: k.renamed, score: problemScore(k.check) };
+    return { files: k.files, raw, check: k.check, checkBefore: before, renamed: [...own.renamed, ...k.renamed], score: problemScore(k.check) };
 }
-// A local fix (no model) must not bring any NEW problem. Rehearsal: the rename clickContent -> clickNewContent (names 80%
-// alike) lowered the score (a missing method + a skipped step became one changed click), but it clicked another link.
 // Run 11: before, a problem was "stuck" after ONE repair that did not fix it; resend often fixed the same kind of problem
 // with its second call. Now a problem is stuck only after it was sent this many times.
 export const MAX_TRIES = 2;
+// A local fix (no model) must not bring any NEW problem. Rehearsal: the rename clickContent -> clickNewContent (names 80%
+// alike) lowered the score (a missing method + a skipped step became one changed click), but it clicked another link.
 const onlyFewer = (next, best) => {
     const old = new Set(best.check.problems.map(problemKey));
     return next.check.problems.every((p) => old.has(problemKey(p)));
@@ -126,6 +128,27 @@ export function mergeAnswerFiles(prev, patch) {
 function renameCall(files, from, to) {
     return files.map((f) => (isTestFile(f) ? { ...f, content: f.content.replace(new RegExp(`(\\.\\s*)${esc(from)}(\\s*\\()`, "g"), `$1${to}$2`) } : f));
 }
+// Another method of the same object, on one line of the test.
+function swapCall(files, s) {
+    return files.map((f) => {
+        if (f !== answerTest(files)) {
+            return f;
+        }
+        const lines = f.content.split("\n");
+        lines[s.line - 1] = (lines[s.line - 1] ?? "").replace(new RegExp(`(\\.\\s*)${esc(s.from)}(\\s*\\(\\s*\\))`), `$1${s.to}$2`);
+        return { ...f, content: lines.join("\n") };
+    });
+}
+function dropLine(files, line) {
+    return files.map((f) => {
+        if (f !== answerTest(files)) {
+            return f;
+        }
+        const lines = f.content.split("\n");
+        lines.splice(line - 1, 1);
+        return { ...f, content: lines.join("\n") };
+    });
+}
 // ---------- the loop ----------
 export async function repairAnswer(inp) {
     const now = inp.now ?? Date.now;
@@ -155,25 +178,32 @@ export async function repairAnswer(inp) {
     // A refused rename is remembered: from then on diagnose() sends that problem to the model (run 11: it stayed "local"
     // forever, was never sent, and the missing method spread to 7 later tests).
     const refused = new Set();
+    const noLocal = { noRename: refused, noDrop: refused };
     const localFixes = () => {
         if (!best || inp.mode !== "diagnosis") {
             return;
         }
-        const ev = new Evidence(inp.base, best.files, best.check, inp.wsRoot);
-        for (const d of diagnose(ev, { noRename: refused }).filter((x) => x.route === "local" && x.rename)) {
-            const c = evaluate(inp, renameCall(best.files, d.rename.from, d.rename.to), best.raw);
-            if (isBetter(c, best) && onlyFewer(c, best)) {
-                best = { ...c, renamed: [...best.renamed, ...c.renamed] };
-                rec.localFixes.push(`${d.cause}: ${d.rename.from} -> ${d.rename.to}`);
+        for (;;) { // one at a time: a fix changes the line numbers of the test
+            const cur = best;
+            const d = diagnose(new Evidence(inp.base, cur.files, cur.check, inp.wsRoot), noLocal).find((x) => x.route === "local");
+            if (!d) {
+                return;
+            }
+            const what = d.swap ? `${d.cause}: ${d.swap.from} -> ${d.swap.to}` : d.rename ? `${d.cause}: ${d.rename.from} -> ${d.rename.to}` : `${d.cause}: removed ${d.key.slice("extra-step:".length)}`;
+            const c = evaluate(inp, d.swap ? swapCall(cur.files, d.swap) : d.rename ? renameCall(cur.files, d.rename.from, d.rename.to) : dropLine(cur.files, d.dropLine), cur.raw);
+            if (isBetter(c, cur) && onlyFewer(c, cur)) {
+                best = { ...c, renamed: [...cur.renamed, ...c.renamed] };
+                rec.localFixes.push(what);
             }
             else {
                 refused.add(d.key);
-                (rec.refusedLocalFixes ??= []).push(`${d.cause}: ${d.rename.from} -> ${d.rename.to}`);
+                (rec.refusedLocalFixes ??= []).push(what);
             }
         }
     };
     localFixes();
     const tries = new Map();
+    let notUsed = []; // why the last repair was refused (new problems): the next request says it
     for (let n = 1;; n++) {
         if (best && !best.check.problems.length) {
             rec.stopReason = "no problems";
@@ -213,7 +243,7 @@ export async function repairAnswer(inp) {
         }
         else {
             const ev = new Evidence(inp.base, best.files, best.check, inp.wsRoot);
-            sent = diagnose(ev, { noRename: refused }).filter((d) => d.route === "model" && !rec.stuck.includes(d.key)).slice(0, 6);
+            sent = diagnose(ev, noLocal).filter((d) => d.route === "model" && !rec.stuck.includes(d.key)).slice(0, 6);
             if (!sent.length) {
                 rec.stopReason = "only problems left that the model cannot fix or that came back";
                 break;
@@ -223,7 +253,7 @@ export async function repairAnswer(inp) {
                 { role: "system", content: inp.systemPrompt },
                 { role: "user", content: inp.userPrompt },
                 { role: "assistant", content: JSON.stringify({ files: best.files }) },
-                { role: "user", content: buildRepairMessage(sent, ev.testText) },
+                { role: "user", content: buildRepairMessage(sent, ev.testText, notUsed) },
             ];
         }
         const round = {
@@ -254,7 +284,12 @@ export async function repairAnswer(inp) {
             if (!best || (inp.mode === "resend" ? c.score < best.score : isBetter(c, best))) {
                 best = c;
                 round.accepted = true;
+                notUsed = [];
                 localFixes();
+            }
+            else if (inp.mode === "diagnosis") {
+                const known = new Set(best.check.problems.map(problemKey));
+                notUsed = c.check.problems.filter((p) => !known.has(problemKey(p)) && p.kind !== "conflict" && p.kind !== "copied-element").map((p) => p.message).slice(0, 4);
             }
         }
         catch (e) {
@@ -286,7 +321,7 @@ export async function repairAnswer(inp) {
             rec.keptVersions = best.renamed;
         }
         const ev = new Evidence(inp.base, best.files, best.check, inp.wsRoot);
-        rec.left = diagnose(ev, { noRename: refused }).map((d) => ({ key: d.key, cause: d.cause, route: rec.stuck.includes(d.key) ? "stuck" : d.route, title: d.title, evidence: d.evidence }));
+        rec.left = diagnose(ev, noLocal).map((d) => ({ key: d.key, cause: d.cause, route: rec.stuck.includes(d.key) ? "stuck" : d.route, title: d.title, evidence: d.evidence }));
     }
     if (!best) {
         return { data: undefined, record: rec };
