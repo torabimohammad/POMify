@@ -12,7 +12,8 @@
   ],
   "activationEvents": [
     "onCommand:extension.E2E_to_POM",
-    "onCommand:extension.setOpenAIKey"
+    "onCommand:extension.setOpenAIKey",
+    "onCommand:extension.repairFromTestResults"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -20,6 +21,10 @@
       {
         "command": "extension.E2E_to_POM",
         "title": "Convert an E2E .java test in POM structure"
+      },
+      {
+        "command": "extension.repairFromTestResults",
+        "title": "POMify: Repair converted tests from the test results"
       },
       {
         "command": "extension.setOpenAIKey",

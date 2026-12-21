@@ -14,6 +14,7 @@ import { addMissingPageImports, pageClassOf } from "./suite/suiteCheck.js";
 import { extractJSON } from "./repair/answerJson.js";
 import { formatRepairMarkdown, repairAnswer } from "./repair/repairLoop.js";
 import { fixMechanicalJava, keepTestOrder, declaredClasses } from "./suite/javaFixes.js";
+import { formatRunRepairMarkdown, readSurefire, repairFromRun } from "./repair/runRepair.js";
 import { loadProject, extractIntent, buildIntentContract, checkIntent, formatIntentMarkdown, } from "./intent/index.js";
 const SECRET_KEY_OPENAI = "OPENAI_API_KEY"; // Need to generate key from OpenAI Api keys
 // Utility for debug
@@ -614,8 +615,199 @@ async function runIntentCheck(wsRoot, sourceText, summary, runId) {
     }
     return results;
 }
+// ---------- Direction 3, Part B: repair from the test results ----------
+// The user runs the tests as usual (e.g. `mvn test`). This command reads the surefire reports of the workspace and
+// repairs ONE failure of each converted test (one round: a local fix or at most one model call). Then the user runs
+// the tests again. A summary record is saved in .gtopom/runs/runrepair-<time>.json.
+async function javaFilesUnder(root, skip = new Set(["node_modules", "target", "out", "build", "dist"])) {
+    const out = [];
+    async function walk(dir) {
+        let entries;
+        try {
+            entries = await fs.readdir(dir, { withFileTypes: true });
+        }
+        catch {
+            return;
+        }
+        for (const e of entries) {
+            const full = path.join(dir, e.name);
+            if (e.isDirectory()) {
+                if (!skip.has(e.name) && !e.name.startsWith(".")) {
+                    await walk(full);
+                }
+            }
+            else if (e.name.endsWith(".java")) {
+                out.push(full);
+            }
+        }
+    }
+    await walk(root);
+    return out;
+}
+async function surefireFailures(wsRoot) {
+    const out = [];
+    async function walk(dir, depth) {
+        if (depth > 4) {
+            return;
+        }
+        let entries;
+        try {
+            entries = await fs.readdir(dir, { withFileTypes: true });
+        }
+        catch {
+            return;
+        }
+        for (const e of entries) {
+            if (!e.isDirectory() || e.name === "node_modules" || e.name.startsWith(".")) {
+                continue;
+            }
+            const full = path.join(dir, e.name);
+            if (e.name === "surefire-reports" || e.name === "failsafe-reports") {
+                for (const f of await fs.readdir(full)) {
+                    if (/^TEST-.*\.xml$/.test(f)) {
+                        out.push(...readSurefire(await fs.readFile(path.join(full, f), "utf8")));
+                    }
+                }
+            }
+            else {
+                await walk(full, depth + 1);
+            }
+        }
+    }
+    await walk(wsRoot, 0);
+    return out;
+}
+async function repairFromTestResults(ctx) {
+    const wsRoot = getWorkspaceRoot();
+    const cfg = getConfiguration();
+    const runId = new Date().toISOString();
+    const failures = await surefireFailures(wsRoot);
+    const javaFiles = await javaFilesUnder(wsRoot);
+    const fileOf = (cls) => javaFiles.find((f) => path.basename(f) === `${cls}.java`);
+    // tests written by POMify: the run records say which original test each converted test comes from
+    const origin = new Map();
+    try {
+        const dir = path.join(wsRoot, ".gtopom", "runs");
+        for (const f of await fs.readdir(dir)) {
+            try {
+                const r = JSON.parse(await fs.readFile(path.join(dir, f), "utf8"));
+                for (const w of r.files ?? []) {
+                    origin.set(path.basename(String(w.file)).replace(/\.java$/, ""), r.test);
+                }
+            }
+            catch { /* not a run record */ }
+        }
+    }
+    catch { /* no records */ }
+    const recs = [];
+    const done = new Set();
+    const key = await getOpenAIKey(ctx);
+    const openai = new OpenAI({
+        apiKey: key,
+        timeout: cfg.requestTimeoutMinutes > 0 ? cfg.requestTimeoutMinutes * 60 * 1000 : NO_TIME_LIMIT_MS,
+        maxRetries: cfg.requestRetries,
+    });
+    const systemPrompt = SYSTEM_PROMPT.replaceAll("{{basePackagePO}}", cfg.basePackagePO).replaceAll("{{basePackageTEST}}", cfg.basePackageTEST);
+    for (const failure of failures) {
+        if (done.has(failure.cls)) {
+            continue;
+        } // one failure per test and round
+        const origName = origin.get(failure.cls) ?? (failure.cls.endsWith("POMTest") ? failure.cls.slice(0, -"POMTest".length) : undefined);
+        const testPath = fileOf(failure.cls);
+        const origPath = origName ? fileOf(origName) : undefined;
+        if (!origName || !testPath || !origPath || origPath === testPath) {
+            continue;
+        } // not a converted test
+        done.add(failure.cls);
+        const base = await loadProject(wsRoot);
+        const testText = await fs.readFile(testPath, "utf8");
+        // the converted test + the Page Objects it uses (not other tests, not the base test class)
+        const files = [{ path: path.relative(wsRoot, testPath).replace(/\\/g, "/"), content: testText }];
+        const used = [...base.classes.keys()].filter((n) => new RegExp(`\\b${n}\\b`).test(testText));
+        for (const n of [...used]) {
+            for (const c of base.chain(n).slice(1)) {
+                used.push(c.name);
+            }
+        } // + their superclasses
+        for (const name of used) {
+            const c = base.get(name);
+            if (!c || name === failure.cls || /Test$/.test(name)) {
+                continue;
+            }
+            if (c.methods.some((m) => /@(Test|ParameterizedTest|RepeatedTest)\b/.test(m.annotations))) {
+                continue;
+            }
+            const p = fileOf(name);
+            if (p && !files.some((f) => f.path === path.relative(wsRoot, p).replace(/\\/g, "/"))) {
+                files.push({ path: path.relative(wsRoot, p).replace(/\\/g, "/"), content: await fs.readFile(p, "utf8") });
+            }
+        }
+        trace(runId, "runRepair:start", { test: failure.cls, mode: cfg.repairMode, type: failure.type, files: files.map((f) => f.path) });
+        const r = await repairFromRun({
+            mode: cfg.repairMode,
+            call: (messages) => callModelRaw(openai, cfg.OpenAI_model, messages),
+            base,
+            originalSource: await fs.readFile(origPath, "utf8"),
+            files,
+            failure,
+            systemPrompt,
+            skipTests: [origName],
+        });
+        // apply as one unit: write all changed files, or (on an error) put the old ones back
+        if (r.files) {
+            const written = [];
+            try {
+                for (const f of r.files) {
+                    const abs = path.join(wsRoot, f.path);
+                    const old = files.find((x) => x.path === f.path)?.content;
+                    if (old === f.content) {
+                        continue;
+                    }
+                    await fs.mkdir(path.dirname(abs), { recursive: true });
+                    written.push({ abs, old });
+                    await fs.writeFile(abs, f.content, "utf8");
+                }
+            }
+            catch (e) {
+                for (const w of written) {
+                    try {
+                        if (w.old === undefined) {
+                            await fs.rm(w.abs, { force: true });
+                        }
+                        else {
+                            await fs.writeFile(w.abs, w.old, "utf8");
+                        }
+                    }
+                    catch { /* best effort */ }
+                }
+                r.record.accepted = false;
+                r.record.result = `could not write the files (${String(e)}): nothing changed`;
+            }
+        }
+        trace(runId, "runRepair:done", { test: failure.cls, result: r.record.result, cause: r.record.diagnosis?.cause });
+        recs.push(r.record);
+    }
+    try {
+        const dir = path.join(wsRoot, ".gtopom", "runs");
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(path.join(dir, `runrepair-${runId.replace(/[:.]/g, "-")}.json`), JSON.stringify({ startedAt: runId, mode: cfg.repairMode, model: cfg.OpenAI_model, failures: failures.length, repairs: recs }, null, 2), "utf8");
+    }
+    catch { /* a missing record must never break the repair */ }
+    return recs;
+}
 // This method is called when the extension is activated
 export function activate(context) {
+    /* Direction 3, Part B */
+    context.subscriptions.push(vscode.commands.registerCommand("extension.repairFromTestResults", async () => {
+        try {
+            const recs = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Repairing converted tests from the test results..." }, async () => repairFromTestResults(context));
+            const doc = await vscode.workspace.openTextDocument({ language: "markdown", content: formatRunRepairMarkdown(recs) });
+            await vscode.window.showTextDocument(doc, { preview: true });
+        }
+        catch (e) {
+            vscode.window.showErrorMessage(`Errore: ${e.message || e}`);
+        }
+    }));
     // Save the API Key
     context.subscriptions.push(vscode.commands.registerCommand("extension.setOpenAIKey", async () => {
         const key = await vscode.window.showInputBox({
