@@ -751,6 +751,7 @@ async function repairFromTestResults(ctx) {
             files,
             failure,
             systemPrompt,
+            budget: { maxCalls: cfg.repairMaxCalls, maxMinutes: cfg.repairMaxMinutes },
             skipTests: [origName],
         });
         // apply as one unit: write all changed files, or (on an error) put the old ones back

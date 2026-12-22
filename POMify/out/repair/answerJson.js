@@ -26,17 +26,24 @@ const VALID_ESCAPE = new Set(['"', "\\", "/", "b", "f", "n", "r", "t", "u"]);
 //   \'  -> '         (a Java/JS habit, not valid JSON)
 //   \x  -> \\x       (any other unknown escape: keep the backslash as a character)
 //   a raw line break or tab inside a string -> \n / \t
-//   a " inside a string that is not followed by , } ] or : -> \"   (the string goes on)
+//   a " inside a string that is not followed by , } or : (in a list: , or ]) -> \"   (the string goes on)
 export function repairJsonText(json) {
     const out = [];
     const fixes = new Set();
     let inString = false;
+    const open = []; // the { and [ around this place
     for (let i = 0; i < json.length; i++) {
         const ch = json[i];
         if (!inString) {
             out.push(ch);
             if (ch === '"') {
                 inString = true;
+            }
+            if (ch === "{" || ch === "[") {
+                open.push(ch);
+            }
+            if (ch === "}" || ch === "]") {
+                open.pop();
             }
             continue;
         }
@@ -74,7 +81,8 @@ export function repairJsonText(json) {
                 j++;
             }
             const after = json[j];
-            if (after === undefined || after === "," || after === "}" || after === "]" || after === ":") {
+            const inList = open[open.length - 1] === "["; // Java code like "tr[" + i + "]" has a quote before a ]
+            if (after === undefined || after === "," || (inList ? after === "]" : after === "}" || after === ":")) {
                 out.push(ch);
                 inString = false;
             }

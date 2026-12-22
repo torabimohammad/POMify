@@ -10,13 +10,16 @@
 //                 a focused model request with the original line as evidence, or STOP when the step is exactly
 //                 the original one (then the cause is outside this test: a human must look).
 // Both modes: a change is used only if the meaning check does not get worse (otherwise a test could "pass" because
-// its checks were deleted) and if no OTHER test of the project changes its steps.
-// One call of repairFromRun = one round (at most one model call); the user (or the experiment) runs the tests again.
+// its checks were deleted) and if no OTHER test of the project changes its steps. An answer that cannot be used
+// (broken JSON, nothing changed, meaning worse) is asked again inside the same budget (gtopom.repairMaxCalls).
+// "diagnosis" also repairs every other wrong element it can without the model, and it uses a model repair only when
+// the named problem is really gone or the test is closer to the original (experiment 15, docs/20).
+// One call of repairFromRun = one round; the user (or the experiment) runs the tests again.
 
 import { describe, type IntentReport, type StepMapEntry } from "../intent/compare.js";
 import { normLocator, Project, traceTestClass, type IntentEvent, type TestTrace } from "../intent/evaluate.js";
 import { checkIntent, traceSource } from "../intent/index.js";
-import { blankComments, readClasses } from "../intent/javaText.js";
+import { blankComments, readClasses, readStatements } from "../intent/javaText.js";
 import { fixMechanicalJava } from "../suite/javaFixes.js";
 import type { AnswerFile } from "../suite/suiteCheck.js";
 import { parseAnswer } from "./answerJson.js";
@@ -204,7 +207,16 @@ export type RunCause =
   | "same-as-original" // the step is exactly the original one: the cause is outside this test
   | "unknown-place"; // the failure is not in a step we know (setup, base class)
 
-export type LocalFix = { kind: "locator"; from: string; to: string } | { kind: "wait"; line: number; ms: number };
+export type LocalFix =
+  | { kind: "locator"; from: string; to: string }
+  | { kind: "wait"; line: number; ms: number }
+  | { kind: "remove"; lines: number[] }; // test lines that do ONLY steps the original test does not have
+
+// What must be true after the repair (else the named problem is still there).
+export interface RepairTarget {
+  steps: string[]; // these original steps must be kept
+  extras: string[]; // these invented steps must be gone (summaries)
+}
 
 export interface RunDiagnosis {
   cause: RunCause;
@@ -214,11 +226,43 @@ export interface RunDiagnosis {
   evidence: string[];
   action: string;
   fix?: LocalFix;
+  target?: RepairTarget;
 }
 
 const locOf = (e: IntentEvent | undefined) => (e?.type === "action" ? e.loc : e?.type === "check" ? e.check.obs?.loc : undefined);
 const eventAt = (t: TestTrace | undefined, side: { line: number; summary: string } | undefined) =>
   side ? t?.events.find((e) => e.where.line === side.line && describe(e) === side.summary) : undefined;
+
+type Extra = IntentReport["extra"][number];
+
+// Extra checks are harmless, and so is clearing a field before typing. Other extra steps can break the test.
+const harmful = (x: Extra) => !/^(assert|clear )/.test(x.summary);
+
+// Lines of the test that do ONLY the invented steps: they can be removed without the model.
+function removableLines(ev: RunEvidence, extras: Extra[]): number[] | undefined {
+  const lines = [...new Set(extras.map((x) => x.line))];
+  const alone = (line: number) => {
+    const here = (ev.generated?.events ?? []).filter((e) => e.where.line === line);
+    return extras.every((x) => x.cls === ev.testClass) && here.length > 0 && here.length === ev.report.extra.filter((x) => x.line === line && x.cls === ev.testClass).length;
+  };
+  return lines.length && lines.every(alone) ? lines : undefined;
+}
+
+function inventedStep(ev: RunEvidence, extras: Extra[], evidence: string[], step?: string): RunDiagnosis {
+  const lines = removableLines(ev, extras);
+  for (const x of extras.slice(0, 3)) {
+    evidence.push(`Line ${x.line} of ${x.cls} does a step the original test does not do: ${x.text} (${x.summary}).`);
+    const b = methodBody(ev.project, x.via[x.via.length - 1]);
+    if (b) {evidence.push(`Your method ${x.via[x.via.length - 1]}: ${b}`);}
+  }
+  return {
+    cause: "invented-step", route: lines ? "local" : "model", step, evidence,
+    title: `The new test does ${extras.length > 1 ? "steps" : "a step"} the original test does not do: ${extras.slice(0, 3).map((x) => x.summary).join(", ")}`,
+    action: "Remove this extra step. If a method does an original step AND the extra step, the test must call a method that does only the original step. Do not remove any original step.",
+    fix: lines ? { kind: "remove", lines } : undefined,
+    target: { steps: [], extras: extras.map((x) => x.summary) },
+  };
+}
 
 function methodBody(project: Project, pageMethod: string | undefined): string | undefined {
   if (!pageMethod) {return undefined;}
@@ -254,12 +298,7 @@ export function diagnoseRun(ev: RunEvidence): RunDiagnosis {
   const body = methodBody(ev.project, place.pageMethod);
   if (body) {evidence.push(`Your method ${place.pageMethod}: ${body}`);}
 
-  if (place.extra) {
-    return {
-      cause: "invented-step", route: "model", title: `The new test does a step the original test does not do: ${place.extra.summary}`, evidence,
-      action: "Remove this step. Each method must do only steps of the original test. Do not remove any original step.",
-    };
-  }
+  if (place.extra) {return inventedStep(ev, [place.extra], evidence);}
   const e = place.entry!;
   evidence.push(`This is step ${e.id} of the original test, line ${e.original.line}: ${e.original.text}`);
   const oe = eventAt(ev.original, e.original);
@@ -270,14 +309,16 @@ export function diagnoseRun(ev: RunEvidence): RunDiagnosis {
   if (e.status !== "kept") {
     if (oLoc && gLoc && oLoc !== gLoc) {
       const check = e.kind === "check";
-      evidence.push(`Original element: ${oLoc}. Your code uses: ${gLoc}.`);
+      evidence.push(`Original element: ${readable(oLoc)}. Your code uses: ${readable(gLoc)}.`);
       return {
+        target: { steps: [e.id], extras: [] },
         cause: check ? "check-reads-other-thing" : "wrong-element", route: "local", step: e.id, evidence, fix: { kind: "locator", from: gLoc, to: oLoc },
         title: `Step ${e.id} ${check ? "reads" : "uses"} another element than the original test`,
-        action: `Use exactly the element of the original line: ${oLoc} (the same locator, not a similar one).`,
+        action: `Use exactly the element of the original line: ${readable(oLoc)} (the same locator, not a similar one). The original line: ${e.original.text}`,
       };
     }
     return {
+      target: { steps: [e.id], extras: [] },
       cause: "value-changed", route: "model", step: e.id, evidence, title: `Step ${e.id} is not the same as in the original test`,
       action: `Make step ${e.id} do exactly what the original line does: ${e.original.text}`,
     };
@@ -310,9 +351,17 @@ export function diagnoseRun(ev: RunEvidence): RunDiagnosis {
     }
   }
   const before = report.stepMap.filter((x) => x.original.line < e.original.line && x.status !== "kept");
+  // steps the original test does not do, before the failing step (experiment 15: these were taken for "a human must look")
+  const events = ev.generated?.events ?? [];
+  const at = events.findIndex((x) => x.where.line === gen.line && describe(x) === gen.summary);
+  const extras = report.extra.filter((x) => harmful(x) && (x.line < gen.line
+    || (x.line === gen.line && at >= 0 && events.findIndex((y) => y.where.line === x.line && describe(y) === x.summary) < at)));
+  if (!before.length && extras.length) {return inventedStep(ev, extras, evidence, e.id);}
   if (before.length) {
     for (const b of before.slice(0, 3)) {evidence.push(`Earlier step ${b.id} is not like the original (${b.status}): ${b.original.text}`);}
+    for (const x of extras.slice(0, 2)) {evidence.push(`Line ${x.line} also does a step the original test does not do: ${x.text} (${x.summary})`);}
     return {
+      target: { steps: before.slice(0, 3).map((b) => b.id), extras: [] },
       cause: "earlier-step-wrong", route: "model", step: e.id, evidence, title: `Step ${e.id} fails because an earlier step is not like the original test`,
       action: `Make the earlier step(s) ${before.slice(0, 3).map((b) => b.id).join(", ")} do exactly what the original lines do.`,
     };
@@ -330,7 +379,13 @@ const BY_CODE: Record<string, string> = {
   id: "id", name: "name", xpath: "xpath", css: "cssSelector", linkText: "linkText", partialLinkText: "partialLinkText", className: "className", tagName: "tagName",
 };
 
+// Some locators are only names our checker uses ("the selected option of ...", "a td inside ..."): never Java code.
+const SELECTED = "::selected";
+const isRealLocator = (loc: string) => !loc.endsWith(SELECTED) && !loc.includes(" >> ");
+const readable = (loc: string) => (loc.endsWith(SELECTED) ? `the selected option of ${loc.slice(0, -SELECTED.length)} (new Select(...).getFirstSelectedOption())` : loc);
+
 export function byCode(loc: string): string | undefined {
+  if (!isRealLocator(loc)) {return undefined;}
   const i = loc.indexOf(":");
   const code = BY_CODE[loc.slice(0, i)];
   return code ? `By.${code}(${JSON.stringify(loc.slice(i + 1))})` : undefined;
@@ -354,6 +409,92 @@ export function replaceLocator(files: AnswerFile[], from: string, to: string): A
   if (hits.length !== 1) {return undefined;}
   const h = hits[0];
   return files.map((f, i) => (i === h.file ? { ...f, content: f.content.slice(0, h.index) + code + f.content.slice(h.index + h.length) } : f));
+}
+
+// The locator is a field that other methods use too: change it only inside one method ("UsersPage.getStatus").
+export function replaceLocatorInMethod(files: AnswerFile[], pageMethod: string, from: string, to: string): AnswerFile[] | undefined {
+  const code = byCode(to);
+  const [cls, name] = pageMethod.split(".");
+  if (!code) {return undefined;}
+  for (const f of files) {
+    let c;
+    try { c = readClasses(f.content, f.path).find((x) => x.name === cls); } catch { continue; }
+    const m = c?.methods.filter((x) => x.name === name) ?? [];
+    if (!c || m.length !== 1) {continue;}
+    const fields = c.fields.filter((x) => {
+      const by = x.initializer?.trim().match(/^By\.(\w+)\(\s*("(?:[^"\\\n]|\\.)*")\s*\)$/);
+      try { return !!by && !!BY_KIND[by[1]] && normLocator(BY_KIND[by[1]], JSON.parse(by[2])) === from; } catch { return false; }
+    });
+    if (fields.length !== 1) {continue;}
+    const start = m[0].bodyOffset;
+    const body = f.content.slice(start, start + m[0].body.length);
+    const next = body.replace(new RegExp(`(?<![\\w."])(?:this\\.)?${fields[0].name}\\b(?!\\s*\\()`, "g"), () => code);
+    if (next === body) {continue;}
+    return files.map((x) => (x === f ? { ...f, content: f.content.slice(0, start) + next + f.content.slice(start + m[0].body.length) } : x));
+  }
+  return undefined;
+}
+
+// Page Object methods called in one line of the test (a check does not record them): "postsPage.getText()" -> PostsPage.getText
+function calledOn(files: AnswerFile[], text: string): string[] {
+  const names = new Set([...text.matchAll(/\.\s*(\w+)\s*\(/g)].map((m) => m[1]));
+  return files.filter((f) => !isTestFile(f)).flatMap((f) => {
+    try { return readClasses(f.content, f.path).flatMap((c) => c.methods.filter((m) => names.has(m.name)).map((m) => `${c.name}.${m.name}`)); } catch { return []; }
+  });
+}
+
+// One test line calls a method that does an original step AND an invented step: copies of that method, each without one
+// statement, and the test line calls the copy (or a method that already does just that). The caller checks which is right.
+export function withoutOneStatement(files: AnswerFile[], line: number, text: string): Array<{ name: string; files: AnswerFile[] }> {
+  const t = testOf(files);
+  const targets = calledOn(files, text);
+  if (!t || targets.length !== 1) {return [];}
+  const [cls, name] = targets[0].split(".");
+  const file = files.find((f) => { try { return readClasses(f.content, f.path).some((c) => c.name === cls); } catch { return false; } })!;
+  const c = readClasses(file.content, file.path).find((x) => x.name === cls)!;
+  const methods = c.methods.filter((m) => m.name === name);
+  const testLines = t.content.split("\n");
+  const call = new RegExp(`(\\.\\s*)${name}(\\s*\\()`, "g");
+  if (methods.length !== 1 || (testLines[line - 1]?.match(call) ?? []).length !== 1) {return [];}
+  const m = methods[0];
+  const sts = readStatements(m.body, m.bodyOffset);
+  if (sts.length < 2 || sts.some((s) => s.conditional)) {return [];}
+  const norm = (s: string) => s.replace(/\s+/g, "");
+  const out: Array<{ name: string; files: AnswerFile[] }> = [];
+  for (const s of sts) {
+    if (!/^(this\.)?\w+\s*\./.test(s.text) && !/^\w+\s*\(/.test(s.text)) {continue;} // only calls, never a declaration or return
+    const semi = file.content.indexOf(";", s.offset + s.text.replace(/;$/, "").length);
+    if (semi < 0) {continue;}
+    const from = s.offset - m.bodyOffset;
+    const body = (m.body.slice(0, from).replace(/[ \t]*$/, "") + m.body.slice(semi + 1 - m.bodyOffset).replace(/^[ \t]*\r?\n/, ""));
+    const same = c.methods.find((x) => !x.isConstructor && x.params.length === m.params.length && norm(x.body) === norm(body));
+    const only = body.trim().match(/^(?:this\.)?driver\s*\.\s*findElement\(\s*(?:this\.)?(\w+)\s*\)\s*\.\s*click\(\)\s*;$/);
+    const base = only ? `click${only[1][0].toUpperCase()}${only[1].slice(1)}` : `${name}Only`;
+    let next = same?.name ?? base;
+    for (let i = 2; !same && c.methods.some((x) => x.name === next); i++) {next = `${base}${i}`;}
+    let content = file.content;
+    if (!same) {
+      const at = content.lastIndexOf(name, m.bodyOffset);
+      const head = content.slice(content.lastIndexOf("\n", at) + 1, m.bodyOffset).replace(new RegExp(`\\b${name}(\\s*\\()`), `${next}$1`);
+      const end = m.bodyOffset + m.body.length + 1; // after the closing bracket
+      const nl = content.includes("\r\n") ? "\r\n" : "\n";
+      content = `${content.slice(0, end)}${nl}${nl}${head}${body}}${content.slice(end)}`;
+    }
+    const lines = [...testLines];
+    lines[line - 1] = lines[line - 1].replace(call, `$1${next}$2`);
+    out.push({ name: `${cls}.${next}`, files: files.map((f) => (f === t ? { ...f, content: lines.join("\n") } : f === file ? { ...f, content } : f)) });
+  }
+  return out;
+}
+
+// Remove whole lines of the test (only simple one-line calls).
+export function removeLines(files: AnswerFile[], lines: number[]): AnswerFile[] | undefined {
+  const t = testOf(files);
+  if (!t) {return undefined;}
+  const all = t.content.split("\n");
+  if (!lines.every((l) => /^\s*[\w.]+(\([^;]*\))?(\.\w+\([^;]*\))*;\s*(\/\/.*)?$/.test(all[l - 1] ?? "") && !/^\s*return\b/.test(all[l - 1]))) {return undefined;}
+  const content = all.filter((_, i) => !lines.includes(i + 1)).join("\n");
+  return files.map((f) => (f === t ? { ...f, content } : f));
 }
 
 // Put a wait before a line of the test (the same form works in every method: no new "throws").
@@ -419,6 +560,7 @@ export interface RunRepairInput {
   files: AnswerFile[]; // the converted test + the Page Objects it uses, as they are on disk
   failure: TestFailure;
   systemPrompt: string;
+  budget?: { maxCalls: number; maxMinutes: number }; // model budget of this round (0 minutes = no limit)
   skipTests?: string[]; // test classes the "other tests" guard ignores (e.g. the original test)
   now?: () => number;
 }
@@ -427,7 +569,7 @@ export interface RunRepairRecord {
   mode: RepairMode;
   test: string;
   failure: { type: string; message: string; kind: FailKind; loc?: string; frames: Frame[] };
-  diagnosis?: Omit<RunDiagnosis, "fix"> & { fix?: string };
+  diagnosis?: Omit<RunDiagnosis, "fix" | "target"> & { fix?: string };
   localFix?: string;
   refusedLocalFix?: string;
   request?: string;
@@ -436,6 +578,7 @@ export interface RunRepairRecord {
   seconds?: number;
   error?: string;
   calls: number;
+  notUsed?: Array<{ why: string; raw?: string }>; // answers that were asked again
   scoreBefore: number;
   scoreAfter?: number;
   verdictBefore: string;
@@ -476,82 +619,207 @@ function keepPaths(prev: AnswerFile[], next: AnswerFile[]): AnswerFile[] {
   });
 }
 
+// Is the named problem gone? No target = the meaning check cannot see it (e.g. a list position): the next test run decides.
+function solved(target: RepairTarget | undefined, before: IntentReport, after: IntentReport): boolean {
+  if (!target) {return true;}
+  const first = (s: string) => s.replace(/xpath:\((.+)\)\[1\]/, "xpath:$1"); // findElement takes the first match anyway
+  const count = (r: IntentReport, s: string) => r.extra.filter((x) => x.summary === s).length;
+  return target.steps.every((id) => {
+    const e = after.stepMap.find((x) => x.id === id);
+    return !!e && (e.status === "kept" || (!!e.generated && first(e.generated.summary) === e.original.summary));
+  }) && [...new Set(target.extras)].every((s) => count(after, s) <= count(before, s) - target.extras.filter((x) => x === s).length);
+}
+
+const keptIds = (r: IntentReport) => r.stepMap.filter((e) => e.status === "kept").map((e) => e.id);
+
 export async function repairFromRun(inp: RunRepairInput): Promise<{ files?: AnswerFile[]; record: RunRepairRecord }> {
   const now = inp.now ?? Date.now;
+  const budget = inp.budget ?? { maxCalls: 2, maxMinutes: 30 };
   const t = testOf(inp.files);
   const testClass = t ? readClasses(t.content, t.path)[0]?.name ?? inp.failure.cls : inp.failure.cls;
-  const project = withFiles(inp.base, inp.files);
-  const report = checkIntent(project, inp.originalSource, t?.content ?? "", t?.path);
   const ours = new Set<string>([testClass]);
   for (const f of inp.files) { try { for (const c of readClasses(f.content, f.path)) {ours.add(c.name);} } catch { /* skip */ } }
   const frames = framesOf(inp.failure.stack, (c) => ours.has(c));
   const fail = parseFailure(inp.failure);
+  const evidenceOf = (files: AnswerFile[]): RunEvidence => {
+    const project = withFiles(inp.base, files);
+    const test = testOf(files);
+    return {
+      project, report: checkIntent(project, inp.originalSource, test?.content ?? "", test?.path), testClass, failure: fail, frames,
+      original: traceSource(project, inp.originalSource, "ORIGINAL.java"), generated: test ? traceSource(project, test.content, test.path) : undefined,
+    };
+  };
+  const start = evidenceOf(inp.files);
   const rec: RunRepairRecord = {
     mode: inp.mode, test: testClass, failure: { type: inp.failure.type, message: inp.failure.message.slice(0, 600), kind: fail.kind, loc: fail.loc, frames },
-    calls: 0, scoreBefore: meaningScore(report), verdictBefore: report.verdict, accepted: false, result: "", changed: [],
+    calls: 0, scoreBefore: meaningScore(start.report), verdictBefore: start.report.verdict, accepted: false, result: "", changed: [],
   };
   const done = (c: Checked, how: string) => {
     rec.accepted = true;
     rec.scoreAfter = c.score;
     rec.verdictAfter = c.report.verdict;
+    rec.otherTestsChanged = undefined;
     rec.changed = c.files.filter((f, i) => f.content !== inp.files[i]?.content || f.path !== inp.files[i]?.path).map((f) => f.path);
     rec.result = how;
     return { files: c.files, record: rec };
   };
-  // never worse: the meaning check is not worse, and no other test changes its steps
-  const ok = (c: Checked | undefined): boolean => !!c && c.score <= rec.scoreBefore && !c.others.length && c.files.some((f, i) => f.content !== inp.files[i]?.content);
 
+  // ----- without the model -----
+  let cur: Checked = { files: inp.files, report: start.report, score: rec.scoreBefore, others: [] };
   let d: RunDiagnosis | undefined;
+  let hasLocal = false;
   if (inp.mode === "diagnosis") {
-    d = diagnoseRun({ project, report, original: traceSource(withFiles(inp.base, inp.files), inp.originalSource, "ORIGINAL.java"), generated: t ? traceSource(withFiles(inp.base, inp.files), t.content, t.path) : undefined, testClass, failure: fail, frames });
-    const { fix, ...rest } = d;
+    d = diagnoseRun(start);
+    const { fix, target, ...rest } = d;
     rec.diagnosis = { ...rest, fix: fix ? JSON.stringify(fix) : undefined };
     if (d.route === "human") {
       rec.result = "stopped: a human must look (the failing step is exactly like the original)";
       return { record: rec };
     }
-    if (d.route === "local" && d.fix) {
-      const files = d.fix.kind === "locator" ? replaceLocator(inp.files, d.fix.from, d.fix.to) : insertWait(inp.files, d.fix.line, d.fix.ms);
-      const what = d.fix.kind === "locator" ? `${d.cause}: ${d.fix.from} -> ${d.fix.to}` : `${d.cause}: wait ${d.fix.ms} ms before line ${d.fix.line}`;
+    const fixes: string[] = [];
+    const refused: string[] = [];
+    // use a local fix only if no step gets lost and no other test changes; "closer" = the meaning score must get better
+    const use = (files: AnswerFile[] | undefined, what: string, closer: boolean): boolean => {
       const c = files ? checkFiles(inp, files) : undefined;
-      if (ok(c)) {
-        rec.localFix = what;
-        return done(c!, "repaired without the model");
+      const lost = c ? keptIds(cur.report).filter((id) => !keptIds(c.report).includes(id)) : [];
+      if (c && !c.others.length && !lost.length && (closer ? c.score < cur.score : c.score <= cur.score)) {
+        cur = c;
+        fixes.push(what);
+        return true;
       }
-      rec.refusedLocalFix = what + (c ? ` (meaning ${c.score} vs ${rec.scoreBefore}${c.others.length ? `, changes ${c.others.join(", ")}` : ""})` : " (could not apply)");
+      refused.push(what + (!c ? " (could not apply)" : ` (meaning ${c.score} vs ${cur.score}${lost.length ? `, breaks ${lost.join(", ")}` : ""}${c.others.length ? `, changes ${c.others.join(", ")}` : ""})`));
+      return false;
+    };
+    // the wait first: it uses a line number of the failing test
+    let fixed = false;
+    if (fix?.kind === "wait") {fixed = use(insertWait(cur.files, fix.line, fix.ms), `${d.cause}: wait ${fix.ms} ms before line ${fix.line}`, false);}
+    // then EVERY wrong element of the test, not only the one that failed first
+    const tried = new Set<string>();
+    for (let again = true; again;) {
+      again = false;
+      const ev = evidenceOf(cur.files);
+      for (const e of ev.report.stepMap) {
+        const from = locOf(eventAt(ev.generated, e.generated));
+        const to = locOf(eventAt(ev.original, e.original));
+        if (e.status === "kept" || tried.has(e.id) || !from || !to || from === to) {continue;}
+        tried.add(e.id);
+        const what = `${e.kind === "check" ? "check-reads-other-thing" : "wrong-element"} (${e.id}): ${from} -> ${to}`;
+        const n = refused.length;
+        const inMethod = () => [...[...e.generated!.via].reverse(), ...calledOn(cur.files, e.generated!.text)].some((v) => {
+          const files = replaceLocatorInMethod(cur.files, v, from, to);
+          return !!files && use(files, `${what}, only in ${v}`, true);
+        });
+        if (use(replaceLocator(cur.files, from, to), what, true) || inMethod()) {
+          refused.length = n;
+          again = true;
+          break;
+        }
+      }
+    }
+    // and the invented steps up to the failing line: remove the line, or call a copy of the method without that step
+    const failLine = frames.find((f) => f.cls === testClass)?.line ?? 0;
+    const gone = new Set<string>();
+    for (let again = true; again;) {
+      again = false;
+      const ev = evidenceOf(cur.files);
+      for (const x of ev.report.extra.filter((y) => harmful(y) && y.cls === testClass && y.line <= failLine)) {
+        const id = `${x.text}|${x.summary}`;
+        if (gone.has(id)) {continue;}
+        gone.add(id);
+        const what = `invented-step: ${x.summary} (${x.text})`;
+        const lines = removableLines(ev, [x]);
+        const n = refused.length;
+        if ((lines && use(removeLines(cur.files, lines), `${what} removed`, true))
+          || withoutOneStatement(cur.files, x.line, x.text).some((v) => use(v.files, `${what} -> ${v.name}`, true))) {
+          refused.length = n;
+          again = true;
+          break;
+        }
+        refused.splice(n, refused.length - n, `${what} (could not remove)`);
+      }
+    }
+    hasLocal = fixes.length > 0;
+    if (hasLocal) {rec.localFix = fixes.join("; ");}
+    if (refused.length) {rec.refusedLocalFix = refused.join("; ");}
+    if (hasLocal && (fixed || (target && solved(target, start.report, cur.report)))) {return done(cur, "repaired without the model");}
+    // the model sees the state after the local fixes
+    if (hasLocal && testOf(cur.files)?.content.split("\n").length === t?.content.split("\n").length) {
+      const next = diagnoseRun(evidenceOf(cur.files));
+      if (next.route !== "human") {d = next;}
     }
   }
 
-  // the same context for both modes; only the request differs
+  // ----- with the model: the same context and the same budget for both modes; only the request differs -----
+  const base = cur;
   const request = d ? buildDiagnosisRequest(d) : buildResendRequest(inp.failure, frames);
-  const messages: ChatMessage[] = [
-    { role: "system", content: inp.systemPrompt },
-    { role: "user", content: buildRunContext(inp.originalSource, inp.files) + "\n\n" + request },
-  ];
   rec.request = request;
-  rec.calls = 1;
   const t0 = now();
-  try {
-    const answer = await inp.call(messages);
-    rec.seconds = Math.round((now() - t0) / 1000);
-    rec.raw = answer.raw;
-    rec.usage = answer.usage;
-    const patch: AnswerFile[] = (parseAnswer(answer.raw).data?.files ?? []).filter((f: any) => typeof f?.content === "string" && typeof f?.path === "string");
-    const merged = keepPaths(inp.files, mergeAnswerFiles(inp.files, patch)).map((f) => ({ ...f, content: fixMechanicalJava(f.content).source }));
+  let why = "";
+  while (rec.calls < budget.maxCalls && (!budget.maxMinutes || !rec.calls || now() - t0 < budget.maxMinutes * 60000)) {
+    const again = why ? `\n\nYour last answer was not used: ${why}\nSend a corrected answer.` : "";
+    const messages: ChatMessage[] = [
+      { role: "system", content: inp.systemPrompt },
+      { role: "user", content: buildRunContext(inp.originalSource, base.files) + "\n\n" + request + again },
+    ];
+    rec.calls++;
+    let raw: string;
+    try {
+      const answer = await inp.call(messages);
+      raw = answer.raw;
+      rec.usage = { input: (rec.usage?.input ?? 0) + (answer.usage?.input ?? 0), output: (rec.usage?.output ?? 0) + (answer.usage?.output ?? 0) };
+    } catch (e: any) {
+      rec.error = String(e?.message ?? e);
+      if (typeof e?.raw === "string") {rec.raw = e.raw;}
+      rec.result = "model error";
+      break;
+    } finally {
+      rec.seconds = Math.round((now() - t0) / 1000);
+    }
+    rec.raw = raw;
+    const no = (result: string, text: string) => {
+      why = text;
+      rec.result = `answer not used: ${result}`;
+      (rec.notUsed ??= []).push({ why: result, raw });
+    };
+    let patch: AnswerFile[];
+    try {
+      patch = (parseAnswer(raw).data?.files ?? []).filter((f: any) => typeof f?.content === "string" && typeof f?.path === "string");
+    } catch (e: any) {
+      no("it is not valid JSON", `it is not valid JSON (${String(e?.message ?? e).slice(0, 200)}). Inside "content", write every " of the Java code as \\" and every line break as \\n.`);
+      continue;
+    }
+    const merged = keepPaths(base.files, mergeAnswerFiles(base.files, patch)).map((f) => ({ ...f, content: fixMechanicalJava(f.content).source }));
     // the same order as the input, new files at the end (so "changed" compares the same file)
-    const ordered = [...inp.files.map((f) => merged.find((m) => m.path === f.path) ?? f), ...merged.filter((m) => !inp.files.some((f) => f.path === m.path))];
+    const ordered = [...base.files.map((f) => merged.find((m) => m.path === f.path) ?? f), ...merged.filter((m) => !base.files.some((f) => f.path === m.path))];
     const c = checkFiles(inp, ordered);
-    if (ok(c)) {return done(c!, "repaired by the model");}
     rec.scoreAfter = c?.score;
     rec.verdictAfter = c?.report.verdict;
     rec.otherTestsChanged = c?.others.length ? c.others : undefined;
-    rec.result = !c ? "answer not used: no test in it" : c.others.length ? "answer not used: it changes other tests" : c.score > rec.scoreBefore ? "answer not used: the test meaning got worse" : "answer not used: nothing changed";
-  } catch (e: any) {
-    rec.seconds = Math.round((now() - t0) / 1000);
-    rec.error = String(e?.message ?? e);
-    if (typeof e?.raw === "string") {rec.raw = e.raw;}
-    rec.result = "model error";
+    if (!c) {
+      no("no test in it", "there is no test class in it.");
+    } else if (!c.files.some((f, i) => f.content !== base.files[i]?.content)) {
+      no("nothing changed", "the files are the same as before, so the test fails again.");
+    } else if (c.others.length) {
+      no("it changes other tests", `it changes what other tests do (${c.others.join(", ")}). Add a new method instead of changing a method they use.`);
+    } else if (c.score > base.score) {
+      no("the test meaning got worse", "the test no longer does every step and check of the original test (same elements, same values, same order).");
+    } else if (c.files.some((f) => f.content.includes(`${SELECTED}"`))) {
+      no("impossible locator", `"${SELECTED}" is not a real locator. Use new Select(...).getFirstSelectedOption().`);
+    } else if (d && c.score >= base.score && !solved(d.target, base.report, c.report)) {
+      const open = [
+        ...c.report.stepMap.filter((e) => d!.target!.steps.includes(e.id) && e.status !== "kept").map((e) => `step ${e.id} is still not like the original: ${e.original.text}${e.generated ? ` (your code: ${readable(e.generated.summary)})` : " (your code does not do it)"}`),
+        ...[...new Set(d.target!.extras)].filter((s) => c.report.extra.some((x) => x.summary === s)).map((s) => `the extra step is still there: ${s}`),
+      ];
+      no("the named problem is still there", open.join("; ") + ".");
+    } else {
+      return done(c, "repaired by the model");
+    }
   }
+  if (hasLocal) {
+    // the local fixes are safe and bring the test closer to the original: keep them
+    return done(base, `partly repaired without the model; still open: ${d?.title ?? ""}${rec.result ? ` (${rec.result})` : ""}`);
+  }
+  if (!rec.calls) {rec.result = "stopped: no model calls allowed (gtopom.repairMaxCalls)";}
   return { record: rec };
 }
 
@@ -563,6 +831,7 @@ export function formatRunRepairMarkdown(recs: RunRepairRecord[]): string {
     lines.push(`## ${r.test}`, "", `- Failure: ${r.failure.type.replace(/^.*\./, "")}: ${r.failure.message.split("\n")[0].slice(0, 200)}`);
     if (r.diagnosis) {lines.push(`- Cause: ${r.diagnosis.title}`, ...r.diagnosis.evidence.map((e) => `  - ${e}`));}
     if (r.localFix) {lines.push(`- Repaired without the model: ${r.localFix}`);}
+    for (const n of r.notUsed ?? []) {lines.push(`- Model answer not used: ${n.why}`);}
     if (r.refusedLocalFix) {lines.push(`- Local fix not used: ${r.refusedLocalFix}`);}
     lines.push(`- Mode ${r.mode}, model calls ${r.calls}: ${r.result}${r.changed.length ? ` (${r.changed.join(", ")})` : ""}`, "");
   }

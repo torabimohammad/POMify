@@ -5,9 +5,10 @@ import * as assert from "assert";
 import * as path from "path";
 import { readFileSync, readdirSync } from "fs";
 import { fileURLToPath } from "url";
-import { Project, checkIntent } from "../../intent/index.js";
+import { Project } from "../../intent/index.js";
 import { readClasses } from "../../intent/javaText.js";
 import { byCode, insertWait, parseFailure, readSurefire, replaceLocator, repairFromRun, withFiles, formatRunRepairMarkdown, } from "../../repair/runRepair.js";
+import { parseAnswer } from "../../repair/answerJson.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, "..", "..", "..", "fixtures", "suite");
 const PAGES = path.join(ROOT, "pages");
@@ -154,11 +155,12 @@ suite("Direction 3 Part B - one repair round", () => {
         const noCheck = testFile(WITH_WAITS.replace(/\n.*assertFalse.*/, ""));
         const calls = [];
         const r = await repairFromRun(input([t, postsPage()], fail, "resend", [JSON.stringify({ files: [noCheck, postsPage()] })], calls));
-        assert.strictEqual(calls.length, 1);
+        assert.strictEqual(calls.length, 2); // asked again inside the budget, with the reason
+        assert.ok(calls[1][1].content.includes("Your last answer was not used"));
         assert.ok(calls[0][1].content.includes("expected: <false> but was: <true>"));
         assert.ok(calls[0][1].content.includes("ORIGINAL TEST"));
         assert.strictEqual(r.record.accepted, false);
-        assert.ok(/meaning got worse/.test(r.record.result), r.record.result);
+        assert.ok(/meaning got worse/.test(r.record.notUsed[0].why), r.record.result);
     });
     test("a repair that changes another test is NOT used", async () => {
         const t = testFile(WITH_WAITS);
@@ -178,16 +180,113 @@ public class OtherTest extends BaseTest {
         assert.ok(formatRunRepairMarkdown([r.record]).includes("Local fix not used"));
     });
     test("diagnosis model request: focused, with the original line as evidence", async () => {
-        const t = testFile(WITH_WAITS.replace("postsPage.clickContent();", "postsPage.clickContent();\n    postsPage.clickDelete();"));
-        const extraLine = checkIntent(withFiles(baseProject(), [t, postsPage()]), ORIGINAL, t.content, t.path).extra[0].line;
+        // the invented step is inside an "if": POMify cannot take it out without the model
+        const t = testFile(WITH_WAITS);
+        const extraLine = lineOf(t.content, "clickContent");
+        const page = both();
+        page.content = page.content.replace(`driver.findElement(By.id("firstRow")).click();`, `if (driver != null) { driver.findElement(By.id("firstRow")).click(); }`);
         const fail = failure("org.openqa.selenium.NoSuchElementException", `no such element: Unable to locate element: {"method":"xpath","selector":"//*[@id='pages']/table/tbody/tr[3]/td[3]/a[3]"}`, [["PostsPage", "clickDelete", 8], ["DeletePostTestPOMTest", "deletePost", extraLine]]);
         const calls = [];
-        const r = await repairFromRun(input([t, postsPage()], fail, "diagnosis", [JSON.stringify({ files: [testFile(WITH_WAITS)] })], calls));
+        const r = await repairFromRun(input([t, page], fail, "diagnosis", [JSON.stringify({ files: [postsPage()] })], calls));
         assert.strictEqual(r.record.diagnosis?.cause, "invented-step", JSON.stringify(r.record.diagnosis));
         assert.strictEqual(calls.length, 1);
         assert.ok(calls[0][1].content.includes("Send ONLY the files you change"));
         assert.ok(r.record.accepted, r.record.result);
-        assert.deepStrictEqual(r.record.changed, ["src/test/java/tests/DeletePostTestPOMTest.java"]);
+        assert.deepStrictEqual(r.record.changed, ["src/test/java/pages/PostsPage.java"]);
+    });
+});
+// clickContent also clicks a row of the table
+const both = () => ({ ...postsPage(), content: postsPage().content.replace(`By.linkText("Content")).click();`, `By.linkText("Content")).click(); driver.findElement(By.id("firstRow")).click();`) });
+// The 6 mistakes found in experiment 15 (docs/20).
+suite("Direction 3 Part B - fixes after experiment 15", () => {
+    const notFound = (sel) => `no such element: Unable to locate element: {"method":"xpath","selector":"${sel}"}`;
+    const NSE = "org.openqa.selenium.NoSuchElementException";
+    test("1: an extra step BEFORE the failing step is the cause, not 'a human must look'", async () => {
+        // the failing step (confirmDelete) is like the original; an invented click runs before it
+        const t = testFile(WITH_WAITS.replace("postsPage.clickDelete();", "postsPage.clickDelete();\n    postsPage.clickFirst();"));
+        const page = { ...postsPage(), content: postsPage().content.replace("  public void clickDelete", `  public void clickFirst() { driver.findElement(By.id("firstRow")).click(); }\n  public void clickDelete`) };
+        const fail = failure(NSE, notFound("//*[@id='jsdeletePageModal']/div/div/div[2]/button[2]"), [["PostsPage", "confirmDelete", 10], ["DeletePostTestPOMTest", "deletePost", lineOf(t.content, "confirmDelete")]]);
+        const r = await repairFromRun(input([t, page], fail, "diagnosis"));
+        assert.strictEqual(r.record.diagnosis?.cause, "invented-step", JSON.stringify(r.record.diagnosis));
+        assert.strictEqual(r.record.calls, 0);
+        assert.ok(r.record.accepted, r.record.result);
+        assert.ok(!r.files[0].content.includes("clickFirst"));
+        assert.ok(r.files[0].content.includes("clickDelete"));
+    });
+    test("1b: the extra step is inside a method with an original step: the test calls a copy without it (no model)", async () => {
+        const t = testFile(WITH_WAITS);
+        const fail = failure(NSE, notFound("//*[@id='pages']/table/tbody/tr[3]/td[3]/a[3]"), [["PostsPage", "clickDelete", 8], ["DeletePostTestPOMTest", "deletePost", lineOf(t.content, "clickDelete")]]);
+        const r = await repairFromRun(input([t, both()], fail, "diagnosis"));
+        assert.strictEqual(r.record.diagnosis?.cause, "invented-step");
+        assert.strictEqual(r.record.calls, 0, r.record.refusedLocalFix);
+        assert.ok(r.record.accepted, r.record.result);
+        assert.strictEqual(r.record.scoreAfter, 0);
+        assert.ok(r.files[0].content.includes("postsPage.clickContentOnly();"), r.files[0].content);
+        // the old method stays as it is (other tests may use it); the copy has only the original step
+        assert.ok(/public void clickContent\(\) \{[^}]*firstRow/.test(r.files[1].content));
+        assert.ok(/public void clickContentOnly\(\) \{[^}]*"Content"[^}]*\}/.test(r.files[1].content) && !/clickContentOnly\(\) \{[^}]*firstRow/.test(r.files[1].content), r.files[1].content);
+    });
+    test("2: all wrong elements are repaired in one round", async () => {
+        const t = testFile(WITH_WAITS);
+        const page = postsPage(`By.id("wrongRow")`);
+        page.content = page.content.replace(MODAL, `By.id("wrongModal")`);
+        const fail = failure(NSE, `no such element: Unable to locate element: {"method":"css selector","selector":"#wrongRow"}`, [["PostsPage", "clickDelete", 8], ["DeletePostTestPOMTest", "deletePost", lineOf(t.content, "clickDelete")]]);
+        const r = await repairFromRun(input([t, page], fail, "diagnosis"));
+        assert.strictEqual(r.record.calls, 0);
+        assert.ok(!/wrongRow|wrongModal/.test(r.files[1].content), r.files[1].content);
+        assert.strictEqual(r.record.scoreAfter, 0);
+    });
+    test("3: a model repair that leaves the named problem is asked again, then not used", async () => {
+        const t = testFile(WITH_WAITS.replace("    postsPage.clickDelete();\n", "")); // a missing step
+        const fail = failure(NSE, notFound("//*[@id='jsdeletePageModal']/div/div/div[2]/button[2]"), [["PostsPage", "confirmDelete", 9], ["DeletePostTestPOMTest", "deletePost", lineOf(t.content, "confirmDelete")]]);
+        const useless = { ...t, content: t.content.replace("postsPage.confirmDelete();", "postsPage.confirmDelete(); // fixed") };
+        const calls = [];
+        const bad = await repairFromRun(input([t, postsPage()], fail, "diagnosis", [JSON.stringify({ files: [useless] }), JSON.stringify({ files: [useless] })], calls));
+        assert.strictEqual(bad.record.diagnosis?.cause, "earlier-step-wrong", JSON.stringify(bad.record.diagnosis));
+        assert.strictEqual(bad.record.accepted, false);
+        assert.strictEqual(calls.length, 2);
+        assert.ok(/named problem is still there/.test(bad.record.result), bad.record.result);
+        assert.ok(/is still not like the original/.test(calls[1][1].content));
+        const good = await repairFromRun(input([t, postsPage()], fail, "diagnosis", [JSON.stringify({ files: [useless] }), JSON.stringify({ files: [testFile(WITH_WAITS)] })]));
+        assert.ok(good.record.accepted, good.record.result);
+        assert.strictEqual(good.record.calls, 2);
+    });
+    test("4: names that only the checker uses are never written into Java", () => {
+        assert.strictEqual(byCode("id:jscategory::selected"), undefined);
+        assert.strictEqual(byCode("xpath://table/tr >> tagName:td"), undefined);
+        assert.strictEqual(byCode("xpath://a/following-sibling::b"), `By.xpath("//a/following-sibling::b")`);
+    });
+    test("5: a locator field that another method uses is changed only where it is wrong", async () => {
+        const t = testFile(WITH_WAITS);
+        const page = postsPage();
+        page.content = page.content.replace("  public PostsPage(", `  private final By row = ${ROW};\n  public PostsPage(`)
+            .replace(`driver.findElement(${ROW}).click()`, "driver.findElement(row).click()")
+            .replace(`driver.findElement(By.id("pages")).getText()`, "driver.findElement(row).getText()");
+        const fail = failure("org.opentest4j.AssertionFailedError", "expected: <false> but was: <true>", [["DeletePostTestPOMTest", "deletePost", lineOf(t.content, "assertFalse(postsPage")]]);
+        const r = await repairFromRun(input([t, page], fail, "diagnosis"));
+        assert.ok(r.record.accepted, JSON.stringify(r.record));
+        assert.strictEqual(r.record.calls, 0);
+        assert.ok(r.files[1].content.includes(`driver.findElement(By.id("pages")).getText()`), r.files[1].content);
+        assert.ok(r.files[1].content.includes("driver.findElement(row).click()"));
+        assert.strictEqual(r.record.scoreAfter, 0);
+    });
+    test("6: broken JSON is asked again, in both modes, inside the budget", async () => {
+        const t = testFile(WITH_WAITS.replace("    postsPage.clickDelete();\n", ""));
+        const fail = failure(NSE, notFound("//*[@id='jsdeletePageModal']/div/div/div[2]/button[2]"), [["PostsPage", "confirmDelete", 9], ["DeletePostTestPOMTest", "deletePost", lineOf(t.content, "confirmDelete")]]);
+        for (const mode of ["diagnosis", "resend"]) {
+            const calls = [];
+            const r = await repairFromRun(input([t, postsPage()], fail, mode, [`{"files": [{"path": }`, JSON.stringify({ files: [testFile(WITH_WAITS)] })], calls));
+            assert.strictEqual(calls.length, 2);
+            assert.ok(/not valid JSON/.test(calls[1][1].content));
+            assert.ok(r.record.accepted, r.record.result);
+            const one = await repairFromRun({ ...input([t, postsPage()], fail, mode, [`{"files": [{"path": }`]), budget: { maxCalls: 1, maxMinutes: 30 } });
+            assert.strictEqual(one.record.calls, 1);
+            assert.ok(/not valid JSON/.test(one.record.result));
+        }
+    });
+    test("6b: a quote before a ] inside Java code is repaired without the model", () => {
+        const raw = `{"files":[{"path":"A.java","content":"x(\\"tr[" + i + "]\\");"}]}`;
+        assert.strictEqual(parseAnswer(raw).data.files[0].content, `x("tr[" + i + "]");`);
     });
 });
 //# sourceMappingURL=runRepair.test.js.map
